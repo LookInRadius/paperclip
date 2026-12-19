@@ -42,6 +42,8 @@ function Invoke-A19DockerApi {
     $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'docker_engine', [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::None)
     try {
         $pipe.Connect($TimeoutMs)
+        $pipe.ReadTimeout = $TimeoutMs
+        $pipe.WriteTimeout = $TimeoutMs
         $payload = [byte[]]@()
         if ($null -ne $Body) {
             if ($Body -is [byte[]]) { $payload = $Body }
@@ -115,4 +117,19 @@ function ConvertFrom-A19DockerJson {
     param([Parameter(Mandatory=$true)][string]$Json)
     if ([string]::IsNullOrWhiteSpace($Json)) { return $null }
     return (ConvertFrom-Json -InputObject $Json)
+}
+
+
+function Get-A19DockerApiVersion {
+    [CmdletBinding()]
+    param([int]$TimeoutMs = 15000)
+    $ping = Invoke-A19DockerApi -Method GET -Path '/_ping' -TimeoutMs $TimeoutMs
+    if ($ping.StatusCode -ne 200 -or $ping.Body.Trim() -ne 'OK') {
+        throw 'DOCKER_ENGINE_PING_FAILED'
+    }
+    $version = $ping.Headers['api-version']
+    if ([string]::IsNullOrWhiteSpace($version) -or $version -notmatch '^\d+\.\d+$') {
+        throw 'DOCKER_ENGINE_API_VERSION_MISSING'
+    }
+    return $version
 }
