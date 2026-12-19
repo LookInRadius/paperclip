@@ -24,21 +24,33 @@ try {
     [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
 }
 
-# Parse through the pipeline, matching the operator's known-good manual DPAPI
-# inspection in Windows PowerShell 5.1. Preserve and report shape without secrets.
-$records = @($plain | ConvertFrom-Json)
-if ($records.Count -eq 1) {
-    $root = $records[0]
-    $propertyNames = @($root.PSObject.Properties | ForEach-Object { $_.Name })
-    if ($propertyNames -contains 'Name' -and $propertyNames -contains 'Id') {
-        # The DPAPI payload may have been serialized as a single inspect object.
-        # Do not silently accept it: emit safe shape diagnostics for correction.
-        throw ("DPAPI_ROOT_IS_SINGLE_CONTAINER; ROOT_TYPE={0}; PROPERTIES={1}" -f $root.GetType().FullName, ($propertyNames -join ','))
-    }
-    throw ("DPAPI_ROOT_SHAPE_UNEXPECTED; ROOT_TYPE={0}; PROPERTIES={1}" -f $root.GetType().FullName, ($propertyNames -join ','))
+# IMPORTANT: assign ConvertFrom-Json directly. In Windows PowerShell 5.1,
+# piping the JSON text through ConvertFrom-Json and then wrapping in @()
+# can collapse a top-level JSON array into one pipeline object.
+$parsed = ConvertFrom-Json -InputObject $plain
+if ($parsed -is [array]) {
+    $records = $parsed
+} else {
+    $records = @($parsed)
 }
 if ($records.Count -ne 3) {
-    throw "EXPECTED_THREE_RECORDS_GOT_$($records.Count); ROOT_JSON_START=$($plain.Substring(0,[Math]::Min(2,$plain.Length)))"
+    $rootType = if ($null -eq $parsed) { 'NULL' } else { $parsed.GetType().FullName }
+    $rootProperties = @()
+    if ($null -ne $parsed -and $parsed -isnot [array]) {
+        $rootProperties = @($parsed.PSObject.Properties | ForEach-Object { $_.Name })
+    }
+    throw ("EXPECTED_THREE_RECORDS_GOT_{0}; ROOT_TYPE={1}; PROPERTIES={2}" -f $records.Count, $rootType, ($rootProperties -join ','))
+}
+# Validate parser behavior independently using the same PS 5.1 JSON APIs.
+$parserProbeInput = @(
+    [pscustomobject]@{ Name = '/probe-one'; Id = 'one' },
+    [pscustomobject]@{ Name = '/probe-two'; Id = 'two' },
+    [pscustomobject]@{ Name = '/probe-three'; Id = 'three' }
+)
+$parserProbeJson = ConvertTo-Json -InputObject $parserProbeInput -Depth 5
+$parserProbeResult = ConvertFrom-Json -InputObject $parserProbeJson
+if ($parserProbeResult -isnot [array] -or $parserProbeResult.Count -ne 3) {
+    throw 'POWERSHELL_JSON_ARRAY_SELFTEST_FAILED'
 }
 
 $app = @($records | Where-Object { $_.Name -eq '/paperclip-a19-test-app' })[0]
