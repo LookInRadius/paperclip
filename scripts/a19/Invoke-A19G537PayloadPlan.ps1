@@ -72,6 +72,24 @@ if (@($config.Env).Count -ne 24) { throw 'APP_ENVIRONMENT_COUNT_NOT_24' }
 if ((Get-A19Json $config.Entrypoint) -ne (Get-A19Json $snapApp.Config.Entrypoint)) { throw 'APP_ENTRYPOINT_ARRAY_CHANGED' }
 if ((Get-A19Json $config.Cmd) -ne (Get-A19Json $snapApp.Config.Cmd)) { throw 'APP_CMD_ARRAY_CHANGED' }
 
+# Fail closed on unknown non-default Config fields too. Hostname is generated
+# by Docker when not explicitly set; the captured value equals the old container
+# short ID and must not be replayed into the replacement.
+$configKnown=@{}; foreach($n in $configFields + @('Image','Hostname','Domainname','MacAddress','NetworkDisabled','StopTimeout','Shell','Volumes')) { $configKnown[$n]=$true }
+$configUnknown=@($snapApp.Config.PSObject.Properties | Where-Object {
+    !$configKnown.ContainsKey($_.Name) -and $null -ne $_.Value -and
+    (Get-A19Json $_.Value) -notin @('null','false','0','[]','{}','""')
+} | ForEach-Object { $_.Name })
+if ($configUnknown.Count -gt 0) {
+    Write-Host ('UNREVIEWED_CONFIG_FIELDS=' + ($configUnknown -join ','))
+    throw 'APP_CONFIG_HAS_UNREVIEWED_NONDEFAULT_FIELDS'
+}
+if ($snapApp.Config.PSObject.Properties['Hostname']) {
+    $oldShortId=[string]$snapApp.Id.Substring(0,12)
+    if ([string]$snapApp.Config.Hostname -ne $oldShortId) { throw 'APP_HOSTNAME_NOT_DOCKER_GENERATED_DEFAULT' }
+    Write-Host 'DOCKER_GENERATED_HOSTNAME_OMITTED=PASS'
+}
+
 $hostFields=@('Binds','LogConfig','NetworkMode','PortBindings','RestartPolicy','CgroupnsMode','IpcMode','ShmSize','Runtime','CapAdd','CapDrop','Privileged','ReadonlyRootfs')
 $hostConfig=Copy-A19Fields -Source $snapApp.HostConfig -Names $hostFields
 $hostConfig['SecurityOpt']=@($seccompOption)
