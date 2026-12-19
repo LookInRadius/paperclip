@@ -139,16 +139,39 @@ try {
     Write-Host 'PROCESS_SECCOMP_MODE=2'
     Write-Host 'PROCESS_EXIT_CODE=0'
 } finally {
-    if ($createdId) {
-        $deleteInspect=Invoke-A19DockerApi -Method GET -Path ("/containers/{0}/json" -f $createdId) -TimeoutMs 10000
+    # If create succeeded but the HTTP response was lost/malformed before its
+    # ID was parsed, recover only by the unique fixed name and ownership checks.
+    $cleanupId=$createdId
+    if (!$cleanupId) {
+        $byName=Invoke-A19DockerApi -Method GET -Path ("/containers/{0}/json" -f $name) -TimeoutMs 10000
+        if ($byName.StatusCode -eq 200) {
+            $named=ConvertFrom-A19DockerJson -Json $byName.Body
+            if ($named.Config.Labels.'com.lookinradius.a19.probe' -ne 'g538' -or $named.Image -ne $imageId) {
+                throw 'NAMED_PROBE_OWNERSHIP_CHECK_FAILED; CONTAINER_LEFT_IN_PLACE'
+            }
+            $cleanupId=[string]$named.Id
+            if ($cleanupId -notmatch '^[0-9a-f]{64}
+if (!$cleanupPassed) { throw 'PROBE_CLEANUP_NOT_CONFIRMED' }
+if (!$baselineAfterPassed) { throw 'BASELINE_POSTCHECK_NOT_CONFIRMED' }
+Write-Host 'PERSISTENT_VOLUMES_UNCHANGED=BY_SCOPE'
+Write-Host 'RESULT=PASS_A19_G538_SECCOMP_PROBE'
+) { throw 'NAMED_PROBE_ID_INVALID; CONTAINER_LEFT_IN_PLACE' }
+        } elseif ($byName.StatusCode -eq 404) {
+            $cleanupPassed=$true
+        } else {
+            throw ("PROBE_NAME_RECOVERY_HTTP_{0}; MANUAL_INSPECTION_REQUIRED" -f $byName.StatusCode)
+        }
+    }
+    if ($cleanupId) {
+        $deleteInspect=Invoke-A19DockerApi -Method GET -Path ("/containers/{0}/json" -f $cleanupId) -TimeoutMs 10000
         if ($deleteInspect.StatusCode -eq 200) {
             $owned=ConvertFrom-A19DockerJson -Json $deleteInspect.Body
-            if ($owned.Config.Labels.'com.lookinradius.a19.probe' -ne 'g538' -or $owned.Image -ne $imageId) { throw 'CLEANUP_OWNERSHIP_CHECK_FAILED; CONTAINER_LEFT_IN_PLACE' }
-            $delete=Invoke-A19DockerApi -Method DELETE -Path ("/containers/{0}?force=true&v=false" -f $createdId) -TimeoutMs 15000
-            if ($delete.StatusCode -notin @(204,404)) { throw ("PROBE_CLEANUP_HTTP_{0}; ID={1}" -f $delete.StatusCode,$createdId) }
+            if ($owned.Config.Labels.'com.lookinradius.a19.probe' -ne 'g538' -or $owned.Image -ne $imageId -or $owned.Id -ne $cleanupId) { throw 'CLEANUP_OWNERSHIP_CHECK_FAILED; CONTAINER_LEFT_IN_PLACE' }
+            $delete=Invoke-A19DockerApi -Method DELETE -Path ("/containers/{0}?force=true&v=false" -f $cleanupId) -TimeoutMs 15000
+            if ($delete.StatusCode -notin @(204,404)) { throw ("PROBE_CLEANUP_HTTP_{0}; ID={1}" -f $delete.StatusCode,$cleanupId) }
             $cleanupPassed=$true
         } elseif ($deleteInspect.StatusCode -eq 404) { $cleanupPassed=$true }
-        else { throw ("PROBE_CLEANUP_INSPECT_HTTP_{0}; ID={1}" -f $deleteInspect.StatusCode,$createdId) }
+        else { throw ("PROBE_CLEANUP_INSPECT_HTTP_{0}; ID={1}" -f $deleteInspect.StatusCode,$cleanupId) }
     }
     if ($cleanupPassed) { Write-Host 'PROBE_CLEANUP=PASS' }
     Assert-A19G538Baseline
