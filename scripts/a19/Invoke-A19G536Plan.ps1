@@ -96,6 +96,26 @@ $checks = [ordered]@{
     SeccompProfileHash = ((Test-Path -LiteralPath $ProfilePath) -and ((Get-FileHash -LiteralPath $ProfilePath -Algorithm SHA256).Hash -eq $expected.ProfileHash))
 }
 
+$profileText = $null
+$seccompOption = $null
+$profileInlineHash = $null
+if ($checks.SeccompProfileHash) {
+    $profileText = Get-Content -LiteralPath $ProfilePath -Raw
+    try {
+        $null = ConvertFrom-Json -InputObject $profileText -ErrorAction Stop
+        $checks['SeccompProfileJsonValid'] = $true
+        $seccompOption = 'seccomp=' + $profileText
+        $profileInlineHash = Get-A19Sha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($seccompOption))
+        $checks['SeccompInlineOptionPrepared'] = $seccompOption.StartsWith('seccomp={')
+    } catch {
+        $checks['SeccompProfileJsonValid'] = $false
+        $checks['SeccompInlineOptionPrepared'] = $false
+    }
+} else {
+    $checks['SeccompProfileJsonValid'] = $false
+    $checks['SeccompInlineOptionPrepared'] = $false
+}
+
 foreach ($key in $checks.Keys) {
     Write-Host ("{0}={1}" -f $key,$(if ([bool]$checks[$key]) {'PASS'} else {'FAIL'}))
 }
@@ -116,9 +136,22 @@ if ($failed.Count -gt 0) {
     throw 'G536_LIVE_PREFLIGHT_FAILED'
 }
 
-# Docker Desktop's Linux daemon must be able to read a seccomp profile path.
-# The current Windows TEMP profile path has not been proven accessible to dockerd.
-Write-Host 'SECCOMP_PROFILE_DELIVERY=BLOCKED_NOT_PROVEN'
+# Docker CLI reads a custom profile on the client and sends its JSON contents in
+# HostConfig.SecurityOpt as "seccomp=<profile-json>". Prepare the same value in
+# memory for the Engine API; do not send it in Plan mode.
+if ($checks.SeccompInlineOptionPrepared) {
+    Write-Host 'SECCOMP_PROFILE_DELIVERY=INLINE_JSON_PREPARED'
+    Write-Host 'SECCOMP_OPTION_TARGET=HostConfig.SecurityOpt'
+    Write-Host ("SECCOMP_OPTION_UTF8_BYTES={0}" -f [Text.Encoding]::UTF8.GetByteCount($seccompOption))
+    Write-Host ("SECCOMP_OPTION_SHA256={0}" -f $profileInlineHash)
+} else {
+    Write-Host 'SECCOMP_PROFILE_DELIVERY=BLOCKED_PROFILE_INVALID'
+}
 Write-Host 'CREATE_PAYLOADS=NOT_SUBMITTED'
 Write-Host 'EXECUTE_MODE=NOT_IMPLEMENTED'
-Write-Host 'RESULT=BLOCKED_A19_G536_SECCOMP_DELIVERY'
+Write-Host 'DOCKER_MUTATIONS=NONE'
+if ($checks.SeccompInlineOptionPrepared) {
+    Write-Host 'RESULT=PASS_A19_G536_INLINE_SECCOMP_PLAN'
+} else {
+    Write-Host 'RESULT=BLOCKED_A19_G536_SECCOMP_PROFILE'
+}
