@@ -47,7 +47,7 @@ $profileBytes=[IO.File]::ReadAllBytes($ProfilePath)
 if ((Get-A19G538Hash $profileBytes) -ne $profileHashExpected) { throw 'SECCOMP_PROFILE_HASH_MISMATCH' }
 $profileObject=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($profileBytes)) -ErrorAction Stop
 $profileCompact=Get-A19G538Json $profileObject
-$securityOpt=@('seccomp=' + $profileCompact,'no-new-privileges')
+$securityOpt=@('seccomp=' + $profileCompact)
 $securityOptJson=Get-A19G538Json $securityOpt
 $securityOptHash=Get-A19G538Hash ([Text.Encoding]::UTF8.GetBytes($securityOptJson))
 
@@ -65,6 +65,7 @@ $hostConfig=[ordered]@{
     NetworkMode='none'
     CapDrop=@('ALL')
     SecurityOpt=$securityOpt
+    NoNewPrivileges=$true
     ReadonlyRootfs=$true
     Privileged=$false
     Memory=268435456
