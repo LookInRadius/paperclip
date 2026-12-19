@@ -4470,4 +4470,285 @@ Duplicate headings receive stable suffixes.
       answer: "hijack",
     }, userB)).rejects.toThrow(/Access denied to another user's query session/i);
   });
+
+  it("prevents cross-user Ask question leakage via hiddenIssueTitle and operationIds in listOperations across shared and team spaces (A19-R06)", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    await plugin.definition.setup(harness.ctx);
+
+    const userA = { actor: { type: "user" as const, userId: "user-a", companyId: COMPANY_ID } };
+    const userB = { actor: { type: "user" as const, userId: "user-b", companyId: COMPANY_ID } };
+    const userMember = { actor: { type: "user" as const, userId: "user-member", companyId: COMPANY_ID } };
+
+    const team = await harness.performAction<{ space: { id: string; slug: string } }>(
+      "create-space",
+      {
+        companyId: COMPANY_ID,
+        displayName: "Platform Team",
+        accessScope: "team",
+        teamKey: "platform",
+        settings: { memberUserIds: ["user-member"] },
+      },
+      userA,
+    );
+
+    const sharedSpaceId = "00000000-0000-4000-8000-000000000001";
+    const teamSpaceId = team.space.id;
+    const allSpaceRows = [
+      {
+        id: sharedSpaceId,
+        company_id: COMPANY_ID, wiki_id: "default", slug: "default", display_name: "default",
+        space_type: "local_folder", folder_mode: "managed_subfolder", root_folder_key: "wiki-root",
+        path_prefix: null, configured_root_path: null, access_scope: "shared",
+        owner_user_id: null, owner_agent_id: null, team_key: null, settings: {}, status: "active",
+        created_at: null, updated_at: null,
+      },
+      {
+        id: teamSpaceId,
+        company_id: COMPANY_ID, wiki_id: "default", slug: team.space.slug, display_name: "Platform Team",
+        space_type: "local_folder", folder_mode: "managed_subfolder", root_folder_key: "wiki-root",
+        path_prefix: `spaces/${team.space.slug}`, configured_root_path: null, access_scope: "team",
+        owner_user_id: "user-a", owner_agent_id: null, team_key: "platform",
+        settings: { memberUserIds: ["user-member", "user-a"] }, status: "active",
+        created_at: null, updated_at: null,
+      },
+    ];
+
+    const sharedUserAOpId = "70000000-0000-4000-8000-000000000001";
+    const sharedUserAOldOpId = "70000000-0000-4000-8000-000000000002";
+    const sharedUserBOpId = "70000000-0000-4000-8000-000000000003";
+    const sharedLintOpId = "70000000-0000-4000-8000-000000000004";
+    const teamUserAOpId = "70000000-0000-4000-8000-000000000005";
+    const teamLintOpId = "70000000-0000-4000-8000-000000000006";
+
+    const aliceSharedQuestion = "Secret acquisition plan for Q4 in shared wiki";
+    const aliceTrackedQuestion = "Tracked confidential budget question outside page";
+    const aliceTeamQuestion = "Confidential team incident postmortem question";
+    const bobSharedQuestion = "Bob own shared space question";
+
+    const opsBySpace = new Map<string, Array<Record<string, unknown>>>([
+      [
+        sharedSpaceId,
+        [
+          {
+            id: sharedUserAOpId,
+            operation_type: "query",
+            status: "done",
+            hidden_issue_id: "issue-shared-a-1",
+            hidden_issue_identifier: "WIKI-SA1",
+            hidden_issue_title: `Query LLM Wiki: ${aliceSharedQuestion.slice(0, 72)}`,
+            hidden_issue_status: "done",
+            project_id: null,
+            run_ids: [],
+            cost_cents: 0,
+            warnings: [],
+            affected_pages: [],
+            metadata: {
+              question: aliceSharedQuestion,
+              answer: "Alice shared secret answer",
+              requestedByUserId: "user-a",
+            },
+            created_at: "2026-12-19T11:10:00.000Z",
+            updated_at: "2026-12-19T11:10:05.000Z",
+          },
+          {
+            id: sharedUserBOpId,
+            operation_type: "query",
+            status: "done",
+            hidden_issue_id: "issue-shared-b-1",
+            hidden_issue_identifier: "WIKI-SB1",
+            hidden_issue_title: `Query LLM Wiki: ${bobSharedQuestion.slice(0, 72)}`,
+            hidden_issue_status: "done",
+            project_id: null,
+            run_ids: [],
+            cost_cents: 0,
+            warnings: [],
+            affected_pages: [],
+            metadata: {
+              question: bobSharedQuestion,
+              answer: "Bob shared answer",
+              requestedByUserId: "user-b",
+            },
+            created_at: "2026-12-19T11:09:00.000Z",
+            updated_at: "2026-12-19T11:09:05.000Z",
+          },
+          {
+            id: sharedLintOpId,
+            operation_type: "lint",
+            status: "done",
+            hidden_issue_id: "issue-shared-lint",
+            hidden_issue_identifier: "WIKI-SL1",
+            hidden_issue_title: "Wiki lint: shared default space",
+            hidden_issue_status: "done",
+            project_id: null,
+            run_ids: [],
+            cost_cents: 0,
+            warnings: [],
+            affected_pages: [],
+            metadata: {},
+            created_at: "2026-12-19T11:08:00.000Z",
+            updated_at: "2026-12-19T11:08:05.000Z",
+          },
+          {
+            id: sharedUserAOldOpId,
+            operation_type: "query",
+            status: "done",
+            hidden_issue_id: "issue-shared-a-old",
+            hidden_issue_identifier: "WIKI-SA2",
+            hidden_issue_title: `Query LLM Wiki: ${aliceTrackedQuestion.slice(0, 72)}`,
+            hidden_issue_status: "done",
+            project_id: null,
+            run_ids: [],
+            cost_cents: 0,
+            warnings: [],
+            affected_pages: [],
+            metadata: {
+              question: aliceTrackedQuestion,
+              answer: "Alice tracked secret answer",
+              requestedByUserId: "user-a",
+            },
+            created_at: "2026-12-19T09:00:00.000Z",
+            updated_at: "2026-12-19T09:00:05.000Z",
+          },
+        ],
+      ],
+      [
+        teamSpaceId,
+        [
+          {
+            id: teamUserAOpId,
+            operation_type: "query",
+            status: "done",
+            hidden_issue_id: "issue-team-a-1",
+            hidden_issue_identifier: "WIKI-TA1",
+            hidden_issue_title: `Query LLM Wiki: ${aliceTeamQuestion.slice(0, 72)}`,
+            hidden_issue_status: "done",
+            project_id: null,
+            run_ids: [],
+            cost_cents: 0,
+            warnings: [],
+            affected_pages: [],
+            metadata: {
+              question: aliceTeamQuestion,
+              answer: "Alice team secret answer",
+              requestedByUserId: "user-a",
+            },
+            created_at: "2026-12-19T11:12:00.000Z",
+            updated_at: "2026-12-19T11:12:05.000Z",
+          },
+          {
+            id: teamLintOpId,
+            operation_type: "lint",
+            status: "done",
+            hidden_issue_id: "issue-team-lint",
+            hidden_issue_identifier: "WIKI-TL1",
+            hidden_issue_title: "Wiki lint: platform team space",
+            hidden_issue_status: "done",
+            project_id: null,
+            run_ids: [],
+            cost_cents: 0,
+            warnings: [],
+            affected_pages: [],
+            metadata: {},
+            created_at: "2026-12-19T11:11:00.000Z",
+            updated_at: "2026-12-19T11:11:05.000Z",
+          },
+        ],
+      ],
+    ]);
+
+    const recordedOperationQueries: Array<{ sql: string; params?: unknown[] }> = [];
+    const origQuery = harness.ctx.db.query.bind(harness.ctx.db);
+    harness.ctx.db.query = async <T,>(sql: string, params?: unknown[]) => {
+      if (sql.includes("wiki_spaces")) {
+        if (sql.includes("AND slug = 'default'")) return [allSpaceRows[0]] as T[];
+        if (sql.includes("slug = $3")) {
+          return allSpaceRows.filter((s) => s.slug === params?.[2]) as T[];
+        }
+        return allSpaceRows as T[];
+      }
+      if (sql.includes("wiki_operations")) {
+        recordedOperationQueries.push({ sql, params });
+        const spaceId = String(params?.[2] ?? "");
+        const spaceOps = opsBySpace.get(spaceId) ?? [];
+        const filterOpType = sql.includes("op.operation_type = $4") ? String(params?.[3] ?? "") : null;
+        const typeFiltered = filterOpType
+          ? spaceOps.filter((op) => op.operation_type === filterOpType)
+          : spaceOps;
+        if (sql.includes("ANY($")) {
+          const trackedParam = params?.find((p) => Array.isArray(p)) as string[] | undefined;
+          return typeFiltered.filter((op) => trackedParam?.includes(String(op.id))) as T[];
+        }
+        if (sql.includes("LIMIT")) {
+          const limitVal = Number(params?.[params.length - 2] ?? 50);
+          const offsetVal = Number(params?.[params.length - 1] ?? 0);
+          return typeFiltered.slice(offsetVal, offsetVal + limitVal) as T[];
+        }
+        return typeFiltered as T[];
+      }
+      return origQuery<T>(sql, params);
+    };
+
+    type OpSummary = {
+      id: string;
+      operationType: string;
+      hiddenIssueTitle: string | null;
+      metadata: Record<string, unknown>;
+    };
+
+    // 1. Shared space: User B must not see User A's queries or question text via hiddenIssueTitle, metadata, or operationIds.
+    const sharedOpsForB = await harness.getData<{ operations: OpSummary[] }>(
+      "operations",
+      { companyId: COMPANY_ID, limit: 2, operationIds: [sharedUserAOpId, sharedUserAOldOpId] },
+      userB,
+    );
+    expect(sharedOpsForB.operations.map((op) => op.id)).toEqual([sharedUserBOpId]);
+    expect(JSON.stringify(sharedOpsForB.operations)).not.toContain(aliceSharedQuestion);
+    expect(JSON.stringify(sharedOpsForB.operations)).not.toContain(aliceTrackedQuestion);
+    expect(sharedOpsForB.operations[0]?.hiddenIssueTitle).toBe(`Query LLM Wiki: ${bobSharedQuestion}`);
+    expect(sharedOpsForB.operations[0]?.metadata.question).toBeUndefined();
+    expect(sharedOpsForB.operations[0]?.metadata.answer).toBeUndefined();
+
+    // Shared space: User B still sees non-query operations (lint) alongside own queries when page includes them.
+    const sharedAllForB = await harness.getData<{ operations: OpSummary[] }>(
+      "operations",
+      { companyId: COMPANY_ID, operationIds: [sharedUserAOldOpId, sharedLintOpId] },
+      userB,
+    );
+    expect(sharedAllForB.operations.map((op) => op.id)).toEqual([sharedUserBOpId, sharedLintOpId]);
+    expect(sharedAllForB.operations.find((op) => op.id === sharedLintOpId)?.hiddenIssueTitle).toBe(
+      "Wiki lint: shared default space",
+    );
+
+    // Shared space: User A still sees their own queries (including tracked operationIds), but not User B's query.
+    const sharedOpsForA = await harness.getData<{ operations: OpSummary[] }>(
+      "operations",
+      { companyId: COMPANY_ID, limit: 2, operationIds: [sharedUserAOldOpId, sharedUserBOpId] },
+      userA,
+    );
+    expect(sharedOpsForA.operations.map((op) => op.id)).toEqual([sharedUserAOpId, sharedUserAOldOpId]);
+    expect(sharedOpsForA.operations[0]?.hiddenIssueTitle).toBe(`Query LLM Wiki: ${aliceSharedQuestion}`);
+    expect(sharedOpsForA.operations[1]?.hiddenIssueTitle).toBe(`Query LLM Wiki: ${aliceTrackedQuestion}`);
+    expect(JSON.stringify(sharedOpsForA.operations)).not.toContain(bobSharedQuestion);
+
+    // 2. Team space: another team member must not see Alice's query via hiddenIssueTitle, metadata, or operationIds,
+    // while still seeing shared team non-query operations (e.g. lint).
+    const teamOpsForMember = await harness.getData<{ operations: OpSummary[] }>(
+      "operations",
+      { companyId: COMPANY_ID, spaceSlug: team.space.slug, operationIds: [teamUserAOpId] },
+      userMember,
+    );
+    expect(teamOpsForMember.operations.map((op) => op.id)).toEqual([teamLintOpId]);
+    expect(JSON.stringify(teamOpsForMember.operations)).not.toContain(aliceTeamQuestion);
+    expect(teamOpsForMember.operations[0]?.hiddenIssueTitle).toBe("Wiki lint: platform team space");
+
+    // 3. Both main SELECT and operationIds ANY(...) SQL queries must include query ownership filtering.
+    const mainQueries = recordedOperationQueries.filter((q) => q.sql.includes("LIMIT"));
+    const trackedQueries = recordedOperationQueries.filter((q) => q.sql.includes("ANY($"));
+    expect(mainQueries.length).toBeGreaterThan(0);
+    expect(trackedQueries.length).toBeGreaterThan(0);
+    for (const q of [...mainQueries, ...trackedQueries]) {
+      expect(q.sql).toContain("requestedByUserId");
+    }
+  });
 });

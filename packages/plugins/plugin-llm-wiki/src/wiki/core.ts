@@ -5596,6 +5596,36 @@ export async function reconcilePendingQueryOperations(
   return reconciled;
 }
 
+function appendQueryOwnershipSqlFilter(
+  params: unknown[],
+  filters: string[],
+  space: WikiSpace,
+  actor?: WikiActorContext | null,
+): void {
+  if (actor?.type === "user") {
+    if (!actor.userId) {
+      filters.push(`op.operation_type <> 'query'`);
+    } else {
+      params.push(actor.userId);
+      const userParam = params.length;
+      if (space.accessScope === "personal" && space.ownerUserId === actor.userId) {
+        filters.push(
+          `(op.operation_type <> 'query' OR op.metadata->>'requestedByUserId' = $${userParam} OR op.metadata->>'requestedByUserId' IS NULL)`,
+        );
+      } else {
+        filters.push(`(op.operation_type <> 'query' OR op.metadata->>'requestedByUserId' = $${userParam})`);
+      }
+    }
+  } else if (actor?.type === "agent") {
+    if (!actor.agentId) {
+      filters.push(`op.operation_type <> 'query'`);
+    } else {
+      params.push(actor.agentId);
+      filters.push(`(op.operation_type <> 'query' OR op.metadata->>'requestedByAgentId' = $${params.length})`);
+    }
+  }
+}
+
 export async function listOperations(ctx: PluginContext, input: {
   companyId: string;
   wikiId?: string | null;
@@ -5629,6 +5659,7 @@ export async function listOperations(ctx: PluginContext, input: {
     params.push(input.status);
     filters.push(`op.status = $${params.length}`);
   }
+  appendQueryOwnershipSqlFilter(params, filters, space, input.actor);
   const filterSql = filters.length ? ` AND ${filters.join(" AND ")}` : "";
   params.push(limit, offset);
   const limitParam = params.length - 1;
@@ -5662,6 +5693,7 @@ export async function listOperations(ctx: PluginContext, input: {
       trackedParams.push(input.operationType);
       trackedFilters.push(`op.operation_type = $${trackedParams.length}`);
     }
+    appendQueryOwnershipSqlFilter(trackedParams, trackedFilters, space, input.actor);
     trackedParams.push(missingTracked);
     const trackedSql = trackedFilters.length ? ` AND ${trackedFilters.join(" AND ")}` : "";
     const extraRows = await ctx.db.query<RawOperationRow>(
@@ -5680,9 +5712,15 @@ export async function listOperations(ctx: PluginContext, input: {
     for (const row of extraRows) byId.set(row.id, row);
   }
 
-  const ordered = [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  // Defense-in-depth JS filter (also guards in-memory test DB mocks that ignore SQL WHERE clauses).
+  const ordered = [...byId.values()]
+    .map((row) => ({ row, metadata: jsonObject(row.metadata) }))
+    .filter(({ row, metadata }) =>
+      row.operation_type !== "query" || canActorReadQueryOperation(space, metadata, input.actor),
+    )
+    .sort((a, b) => b.row.created_at.localeCompare(a.row.created_at));
   return {
-    operations: ordered.map((row) => mapOperationRow(row, sanitizePublicOperationMetadata(jsonObject(row.metadata)))),
+    operations: ordered.map(({ row, metadata }) => mapOperationRow(row, sanitizePublicOperationMetadata(metadata))),
   };
 }
 
