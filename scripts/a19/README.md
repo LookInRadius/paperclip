@@ -139,3 +139,10 @@ A final static-review hardening was added after acceptance: the builder now also
 G5.38 static review correction: the Node probe's `/proc/self/status` parser now uses the correct JavaScript whitespace/digit regex. Commit `8c93761`. Operator Plan run pending; no Docker mutations have been performed by this work.
 
 G5.38 final static-output correction: Plan mode and Execute mode are now labeled separately; `DOCKER_MUTATIONS=NONE` is emitted only in Plan mode. Commit `17e8a4d`.
+
+
+## G5.37 final payload freeze and G5.38 Plan acceptance
+
+Operator reran G5.37 after the Config/Hostname guard was added and reported `PASS_A19_G537_APP_PAYLOAD_PLAN`. The final payload fingerprints match the previously reviewed values: Config `5E56151366476EAE6DAC4CA14D44C1CBDE154D0D34D2BD407E35304CF5DA1C5A`, HostConfig `111596515F0FDDCBA7F291F77060DC3F8F810FB9A6D5E45699056D957AB3C54C`, NetworkingConfig `48A6300A047F3B529B2E3ADF44ED8B2E9A3F5047534AEC9C21B434BC82DA`, create body `775DB21F32EFECA4EE09A6915C15E4DF647B96ADCCBEC33860E7AB8C126A9E34` (13,647 bytes). Generated Hostname omission, runtime metadata omission, inactive ConsoleSize omission, and zero unknown non-default fields all passed.
+
+Operator reported `PASS_A19_G538_PLAN_ONLY`. The disposable probe plan uses the pinned image, no network/mounts/ports/secrets, user `node`, dropped capabilities, `no-new-privileges`, read-only rootfs, 256 MiB memory and 64 PID limit. Profile hash validated; SecurityOpt fingerprint `E2CA48E21ED1357356D35D4C3E33BF6B36229ED75D313E97BF401D10717B77BE`; create body fingerprint `8BF0307A3B6930C115082EBE9E01F0F71E37BC21A857A4B03CD766B466D77374` (12,285 bytes). No Docker mutation occurred. The next step is the one controlled disposable-probe execution, requiring explicit operator approval. Do not start the App/Sidecar transaction until the probe passes and its cleanup plus App/Sidecar/PostgreSQL post-checks are confirmed.
