@@ -4344,7 +4344,96 @@ type QueryStreamEvent = {
   eventType?: string;
   stream?: string | null;
   answer?: string;
+  canonicalFinalResponse?: boolean;
 };
+
+function persistedQueryStatus(status: string): QueryThreadEntry["status"] {
+  if (status === "done") return "done";
+  if (status === "failed" || status === "blocked") return "error";
+  return status === "queued" ? "queued" : "running";
+}
+
+/** Merge persisted Ask operations into the thread, one entry per operation. */
+export function reconcileQueryThread(thread: QueryThreadEntry[], operations: WikiOperationRow[]): QueryThreadEntry[] {
+  const byOperation = new Map(thread.filter((entry) => entry.operationId).map((entry) => [entry.operationId!, entry]));
+  let changed = false;
+  const restored: QueryThreadEntry[] = [];
+  // A start in flight has no operation id yet; restoring now would duplicate it.
+  const startInFlight = thread.some((entry) => entry.operationId === null && entry.status === "queued");
+  for (const op of operations) {
+    if (op.operationType !== "query") continue;
+    const status = persistedQueryStatus(op.status);
+    const meta = op.metadata ?? {};
+    const answer = typeof meta.answer === "string" ? meta.answer : "";
+    const errorMessage = typeof meta.errorMessage === "string" ? meta.errorMessage : undefined;
+    if (!byOperation.has(op.id)) {
+      if (startInFlight) continue;
+      restored.push({
+        id: `op-${op.id}`,
+        prompt: typeof meta.question === "string" ? meta.question : op.hiddenIssueTitle ?? "",
+        operationId: op.id,
+        querySessionId: op.id,
+        hiddenIssueIdentifier: op.hiddenIssueIdentifier,
+        channel: `llm-wiki:query:${op.id}`,
+        status,
+        createdAt: op.createdAt,
+        answer,
+        ...(status === "error" ? { errorMessage: errorMessage ?? "agent session error" } : {}),
+      });
+      continue;
+    }
+    const local = byOperation.get(op.id)!;
+    // A settled local entry is final; only an unsettled one adopts persisted state.
+    if ((local.status === "running" || local.status === "queued") && (status === "done" || status === "error")) {
+      changed = true;
+      byOperation.set(op.id, {
+        ...local,
+        status,
+        answer: status === "done" ? answer || local.answer : local.answer,
+        ...(status === "error" ? { errorMessage: errorMessage ?? local.errorMessage ?? "agent session error" } : {}),
+      });
+    }
+  }
+  if (!changed && restored.length === 0) return thread;
+  const merged = thread.map((entry) => (entry.operationId ? byOperation.get(entry.operationId) ?? entry : entry));
+  const older = restored.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return [...older, ...merged];
+}
+
+/** Apply one query stream event strictly to its own operation entry. */
+export function applyQueryStreamEvent(
+  thread: QueryThreadEntry[],
+  event: QueryStreamEvent,
+  fallbackEntryId?: string | null,
+): QueryThreadEntry[] {
+  const targetOperationId = event.operationId ?? event.querySessionId ?? null;
+  let changed = false;
+  const next = thread.map((entry) => {
+    const matches = targetOperationId
+      ? entry.operationId === targetOperationId
+      : Boolean(fallbackEntryId && entry.id === fallbackEntryId);
+    if (!matches) return entry;
+    // Terminal UI entries never roll back to running or get overwritten by late events.
+    if (entry.status === "done" || entry.status === "error") return entry;
+    if (event.type === "agent.event" && event.eventType === "chunk" && event.message && event.stream !== "stderr") {
+      changed = true;
+      return { ...entry, answer: entry.answer + event.message, status: "running" as const };
+    }
+    if (event.type === "query.done") {
+      changed = true;
+      const answer = event.canonicalFinalResponse
+        ? (typeof event.answer === "string" ? event.answer : "")
+        : (event.answer || entry.answer);
+      return { ...entry, status: "done" as const, answer };
+    }
+    if (event.type === "query.error") {
+      changed = true;
+      return { ...entry, status: "error" as const, errorMessage: event.message ?? "agent session error" };
+    }
+    return entry;
+  });
+  return changed ? next : thread;
+}
 
 function QueryTab({ context, overview }: { context: { companyId: string | null }; overview: OverviewData }) {
   const startQuery = usePluginAction("start-query");
@@ -4359,6 +4448,7 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
   const [filePath, setFilePath] = useState("wiki/concepts/new-page.md");
   const [fileBody, setFileBody] = useState("");
   const [filing, setFiling] = useState<string | null>(null);
+  const nextEntrySeq = useRef(0);
   const fileSource = useMemo(() => {
     for (let i = thread.length - 1; i >= 0; i -= 1) {
       const entry = thread[i];
@@ -4375,26 +4465,35 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
     return null;
   }, [thread]);
 
+  useEffect(() => {
+    setThread([]);
+  }, [context.companyId, activeSpaceSlug]);
+
+  // Every Ask is recovered from its persisted operation, independently of the
+  // live stream: after a reload, for concurrent asks (the stream follows only
+  // one), and when the run finished before the stream was subscribed.
+  const persisted = useOperations(context.companyId, { operationType: "query", spaceSlug: activeSpaceSlug });
+  const refreshPersisted = persisted.refresh;
+  const hasUnsettled = thread.some((entry) => entry.status === "running" || entry.status === "queued");
+  useEffect(() => {
+    if (!hasUnsettled) return;
+    const timer = setInterval(() => refreshPersisted(), 3000);
+    return () => clearInterval(timer);
+  }, [hasUnsettled, refreshPersisted]);
+  useEffect(() => {
+    const operations = persisted.data?.operations;
+    if (!operations) return;
+    setThread((prev) => reconcileQueryThread(prev, operations));
+  }, [persisted.data]);
+
   const stream = usePluginStream<QueryStreamEvent>(activeEntry?.channel ?? "llm-wiki:idle", {
     companyId: context.companyId ?? undefined,
   });
 
   useEffect(() => {
-    if (!activeEntry || !stream.lastEvent) return;
+    if (!stream.lastEvent) return;
     const event = stream.lastEvent;
-    setThread((prev) => prev.map((entry) => {
-      if (entry.id !== activeEntry.id) return entry;
-      if (event.type === "agent.event" && event.eventType === "chunk" && event.message && event.stream !== "stderr") {
-        return { ...entry, answer: entry.answer + event.message, status: "running" };
-      }
-      if (event.type === "query.done") {
-        return { ...entry, status: "done", answer: event.answer || entry.answer };
-      }
-      if (event.type === "query.error") {
-        return { ...entry, status: "error", errorMessage: event.message ?? "agent session error" };
-      }
-      return entry;
-    }));
+    setThread((prev) => applyQueryStreamEvent(prev, event, activeEntry?.id ?? null));
     if (event.type === "query.done" && event.answer && !fileBody.trim()) {
       setFileBody(event.answer);
     }
@@ -4403,7 +4502,8 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
   async function send() {
     if (!context.companyId || !prompt.trim()) return;
     setBusy(true);
-    const entryId = `q-${Date.now()}`;
+    nextEntrySeq.current += 1;
+    const entryId = `q-${Date.now()}-${nextEntrySeq.current}`;
     setThread((prev) => [...prev, {
       id: entryId,
       prompt: prompt.trim(),
@@ -4424,6 +4524,7 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
         issue?: { identifier?: string | null };
         status?: string;
         answer?: string;
+        errorMessage?: string;
       };
       // The run may finish before this component subscribes to the stream;
       // the start response then carries the terminal state and canonical answer.
@@ -4437,7 +4538,7 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
           channel: result.channel ?? `llm-wiki:query:${result.operationId}`,
           status: settled ? (result.status === "done" ? "done" : "error") : "running",
           ...(settled && result.status === "done" ? { answer: result.answer ?? entry.answer } : {}),
-          ...(settled && result.status === "failed" ? { errorMessage: "agent session error" } : {}),
+          ...(settled && result.status === "failed" ? { errorMessage: result.errorMessage ?? "agent session error" } : {}),
         } : entry,
       ));
       setPrompt("");

@@ -2374,6 +2374,7 @@ export async function createOperationIssue(ctx: PluginContext, input: OperationI
       space.id,
       jsonParam({
         ...operationMetadata(operationContext),
+        ...(input.operationType === "query" && input.prompt ? { question: input.prompt } : {}),
         issueOriginId: originId,
         billingCode: operationBillingCode(wikiId, space),
       }),
@@ -3808,13 +3809,16 @@ async function markOperation(ctx: PluginContext, input: {
   affectedPages?: unknown[] | null;
   metadata?: Record<string, unknown> | null;
 }) {
+  // Idempotent by construction: a terminal status is never rolled back or
+  // overwritten by a late or duplicate event, terminal metadata is preserved,
+  // and a run id or warning that is already recorded is not appended again.
   await ctx.db.execute(
     `UPDATE ${tableName(ctx.db.namespace, "wiki_operations")}
-        SET status = $3,
-            run_ids = CASE WHEN $4::jsonb = '[]'::jsonb THEN run_ids ELSE run_ids || $4::jsonb END,
-            warnings = CASE WHEN $5::jsonb = '[]'::jsonb THEN warnings ELSE warnings || $5::jsonb END,
+        SET status = CASE WHEN status IN ('done', 'failed') THEN status ELSE $3 END,
+            run_ids = CASE WHEN $4::jsonb = '[]'::jsonb OR run_ids @> $4::jsonb THEN run_ids ELSE run_ids || $4::jsonb END,
+            warnings = CASE WHEN $5::jsonb = '[]'::jsonb OR warnings @> $5::jsonb THEN warnings ELSE warnings || $5::jsonb END,
             affected_pages = CASE WHEN $6::jsonb = '[]'::jsonb THEN affected_pages ELSE $6::jsonb END,
-            metadata = metadata || $7::jsonb,
+            metadata = CASE WHEN status IN ('done', 'failed') THEN metadata ELSE metadata || $7::jsonb END,
             updated_at = now()
       WHERE company_id = $1 AND id = $2`,
     [
@@ -3903,7 +3907,7 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
   let answer = "";
   // Serialize every lifecycle write so a fast terminal event can never be
   // overwritten by the later "running" bookkeeping.
-  let terminal: { status: "done" | "failed"; answer: string; runId: string } | null = null;
+  let terminal: { status: "done" | "failed"; answer: string; runId: string; errorMessage?: string } | null = null;
   let lifecycle: Promise<void> = Promise.resolve();
   const enqueue = (work: () => Promise<unknown>) => {
     lifecycle = lifecycle.then(async () => { await work(); }).catch((err) => {
@@ -3933,14 +3937,25 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
       });
       if (isTerminalSessionEvent(event)) {
         const finalStatus = event.eventType === "done" ? "done" : "failed";
+        const eventPayload = event.payload && typeof event.payload === "object"
+          ? event.payload as Record<string, unknown>
+          : null;
+        const isCanonicalFinal = eventPayload?.canonicalFinalResponse === true;
         if (event.eventType === "done") {
-          const payloadFinal = event.payload && typeof (event.payload as Record<string, unknown>).finalText === "string"
-            ? ((event.payload as Record<string, unknown>).finalText as string)
-            : "";
+          const payloadFinal = typeof eventPayload?.finalText === "string" ? eventPayload.finalText : "";
           const canonical = payloadFinal.trim() || (event.message ?? "").trim();
-          if (canonical) answer = canonical;
+          if (isCanonicalFinal) {
+            // For native runs resolved through the server's committed
+            // publication decision, never fall back to raw streamed chunks.
+            answer = canonical;
+          } else if (canonical) {
+            answer = canonical;
+          }
         }
-        terminal = { status: finalStatus, answer, runId: event.runId };
+        const errorMessage = event.eventType === "error"
+          ? (event.message ?? "agent session error")
+          : undefined;
+        terminal = { status: finalStatus, answer, runId: event.runId, ...(errorMessage ? { errorMessage } : {}) };
         ctx.streams.emit(channel, {
           type: event.eventType === "done" ? "query.done" : "query.error",
           operationId: operation.operationId,
@@ -3949,6 +3964,7 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
           sessionId: session.sessionId,
           runId: event.runId,
           answer,
+          canonicalFinalResponse: isCanonicalFinal,
           message: event.message,
         });
         ctx.streams.close(channel);
@@ -3959,13 +3975,15 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
           status: finalStatus,
           runId: event.runId,
           warning: event.eventType === "error" ? event.message : null,
-          metadata: { answerLength: finalAnswer.length },
+          metadata: event.eventType === "done"
+            ? { answerLength: finalAnswer.length, answer: finalAnswer }
+            : { errorMessage: errorMessage ?? "agent session error" },
         }));
         enqueue(() => ctx.db.execute(
           `UPDATE ${tableName(ctx.db.namespace, "wiki_query_sessions")}
               SET status = $3,
                   updated_at = now()
-            WHERE company_id = $1 AND id = $2`,
+            WHERE company_id = $1 AND id = $2 AND status = 'active'`,
           [input.companyId, operation.operationId, finalStatus === "done" ? "completed" : "failed"],
         ));
         enqueue(() => ctx.issues.createComment(
@@ -3987,14 +4005,9 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
 
   // Only record "running" if the run has not already reached a terminal state.
   enqueue(async () => {
-    if (terminal) {
-      await markOperation(ctx, {
-        companyId: input.companyId,
-        operationId: operation.operationId,
-        status: (terminal as { status: string }).status,
-      });
-      return;
-    }
+    // A terminal event already wrote the final state; never write "running"
+    // (or repeat any terminal write) after it.
+    if (terminal) return;
     await markOperation(ctx, {
       companyId: input.companyId,
       operationId: operation.operationId,
@@ -4006,11 +4019,12 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
     }
   });
   await lifecycle;
-  const finished = terminal as { status: "done" | "failed"; answer: string } | null;
+  const finished = terminal as { status: "done" | "failed"; answer: string; errorMessage?: string } | null;
 
   return {
     status: finished ? finished.status : "running",
     ...(finished ? { answer: finished.answer } : {}),
+    ...(finished?.errorMessage ? { errorMessage: finished.errorMessage } : {}),
     wikiId,
     spaceSlug: space.slug,
     operationId: operation.operationId,

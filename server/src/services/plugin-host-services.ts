@@ -6,6 +6,7 @@ import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
 import { projectInstanceSecretService } from "./project-instance-secrets.js";
 import { pluginAgentRuntimeState, pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import { readCanonicalFinalResponse } from "./plugin-session-final-response.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -918,6 +919,20 @@ export function buildHostServices(
       .from(issuesTable)
       .where(and(eq(issuesTable.companyId, companyId), inArray(issuesTable.id, uniqueIds)));
     return pluginReadableIssueIds(rows);
+  };
+  // Per-issue admission chain: concurrent session launches for one issue run
+  // one at a time, so the second sees the first one's live run and attaches.
+  const issueLaunchTails = new Map<string, Promise<unknown>>();
+  const serializeIssueLaunch = async <T,>(issueId: string, work: () => Promise<T>): Promise<T> => {
+    const previous = issueLaunchTails.get(issueId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(work);
+    const tail = next.catch(() => undefined);
+    issueLaunchTails.set(issueId, tail);
+    try {
+      return await next;
+    } finally {
+      if (issueLaunchTails.get(issueId) === tail) issueLaunchTails.delete(issueId);
+    }
   };
   // Fetch an issue and require it be both in-company and readable by a
   // non-member plugin. A private (unreadable) issue throws the same "not found"
@@ -3618,29 +3633,83 @@ export function buildHostServices(
 
         // Bind the run to an issue when requested. The issue must be in the
         // company and readable by the plugin; Paperclip Runner requires a task.
-        const boundIssueId = params.issueId ? (await requirePluginReadableIssue(params.issueId, companyId)).id : null;
+        // Reading is not enough to start work: the session's agent must be the
+        // issue's assignee and the issue must be one of this plugin's own open
+        // operations, so a plugin cannot launch a foreign or unassigned task.
+        const boundIssue = params.issueId ? await requirePluginReadableIssue(params.issueId, companyId) : null;
+        if (boundIssue) {
+          if (!boundIssue.assigneeAgentId || boundIssue.assigneeAgentId !== session.agentId) {
+            throw new Error("Issue is not assigned to this session's agent");
+          }
+          if (boundIssue.assigneeUserId) {
+            throw new Error("Issue is assigned to a user and cannot start an agent session run");
+          }
+          if (boundIssue.hiddenAt) {
+            throw new Error("Hidden issue cannot start a run");
+          }
+          if (typeof boundIssue.originKind !== "string" || !boundIssue.originKind.startsWith(`plugin:${pluginKey}:`)) {
+            throw new Error("Issue was not created by this plugin");
+          }
+          if (["backlog", "done", "cancelled"].includes(boundIssue.status)) {
+            throw new Error(`Issue is ${boundIssue.status} and cannot start a run`);
+          }
+        }
+        const boundIssueId = boundIssue?.id ?? null;
 
-        const run = await heartbeat.wakeup(session.agentId, {
-          source: "automation",
-          triggerDetail: "system",
-          reason: params.reason ?? null,
-          payload: boundIssueId ? { prompt: params.prompt, issueId: boundIssueId } : { prompt: params.prompt },
-          contextSnapshot: {
-            ...(boundIssueId ? { issueId: boundIssueId, taskId: boundIssueId } : {}),
-            taskKey: session.taskKey,
-            wakeReason: params.reason ?? null,
-            wakeSource: "automation",
-            wakeTriggerDetail: "system",
-            paperclipAgentMessage: {
-              text: params.prompt,
-              source: "plugin_session",
-              pluginKey,
-              sessionId: params.sessionId,
+        // Admit exactly one run per issue. The assigned-work sweep can start
+        // the same assigned issue; so can a concurrent sendMessage. Serialize
+        // callers in this process, then attach to a run that is already live
+        // for the issue instead of queueing a second (deferred) one.
+        const launch = async () => {
+          if (boundIssueId) {
+            const [live] = await db
+              .select()
+              .from(heartbeatRuns)
+              .where(and(
+                eq(heartbeatRuns.companyId, companyId),
+                eq(heartbeatRuns.agentId, session.agentId),
+                inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${boundIssueId}`,
+              ))
+              .orderBy(heartbeatRuns.createdAt)
+              .limit(1);
+            if (live) {
+              const snapshot = live.contextSnapshot && typeof live.contextSnapshot === "object"
+                ? live.contextSnapshot as Record<string, unknown>
+                : null;
+              // If the live run already carries a plugin session prompt (or is
+              // already running/scheduled), attach directly. If a queued run
+              // was created by recovery without paperclipAgentMessage, fall
+              // through to heartbeat.wakeup so wake-queue coalesces under the
+              // issue row lock and merges the prompt without queueing a second run.
+              if (live.status !== "queued" || snapshot?.paperclipAgentMessage) {
+                return live;
+              }
+            }
+          }
+          return heartbeat.wakeup(session.agentId, {
+            source: "automation",
+            triggerDetail: "system",
+            reason: params.reason ?? null,
+            payload: boundIssueId ? { prompt: params.prompt, issueId: boundIssueId } : { prompt: params.prompt },
+            contextSnapshot: {
+              ...(boundIssueId ? { issueId: boundIssueId, taskId: boundIssueId } : {}),
+              taskKey: session.taskKey,
+              wakeReason: params.reason ?? null,
+              wakeSource: "automation",
+              wakeTriggerDetail: "system",
+              paperclipAgentMessage: {
+                text: params.prompt,
+                source: "plugin_session",
+                pluginKey,
+                sessionId: params.sessionId,
+              },
             },
-          },
-          requestedByActorType: "system",
-          requestedByActorId: pluginId,
-        });
+            requestedByActorType: "system",
+            requestedByActorId: pluginId,
+          });
+        };
+        const run = boundIssueId ? await serializeIssueLaunch(boundIssueId, launch) : await launch();
         if (!run) throw new Error("Agent wakeup was skipped by heartbeat policy");
 
         // Subscribe to live events and forward to the plugin worker as notifications.
@@ -3650,6 +3719,7 @@ export function buildHostServices(
           const TERMINAL_STATUSES = new Set(["succeeded", "interrupted", "failed", "cancelled", "timed_out"]);
 
           let active = true;
+          let terminalDelivered = false;
           const cleanup = () => {
             stopDelivery();
             clearTimeout(timeoutTimer);
@@ -3675,7 +3745,11 @@ export function buildHostServices(
                 const noiseEventType = typeof payload.eventType === "string" ? payload.eventType : null;
                 const isSystemNoise = event.type === "heartbeat.run.event" &&
                   (payload.stream === "system" ||
-                    noiseEventType === "lifecycle" || noiseEventType === "run.presentation.resolved");
+                    noiseEventType === "lifecycle" ||
+                    noiseEventType === "run.presentation.resolved" ||
+                    noiseEventType === "semantic_tool.input" ||
+                    noiseEventType === "semantic_tool.result" ||
+                    noiseEventType === "harness.diagnostic");
                 if (isSystemNoise) {
                   // Lifecycle/presentation bookkeeping is not part of the answer.
                 } else if (event.type === "heartbeat.run.log" || event.type === "heartbeat.run.event") {
@@ -3691,15 +3765,31 @@ export function buildHostServices(
                 } else if (event.type === "heartbeat.run.status") {
                   const status = payload.status as string;
                   if (TERMINAL_STATUSES.has(status)) {
+                    // Terminal delivery is once-only: reconciliation and the
+                    // live event can both report the same terminal status.
+                    if (terminalDelivered) {
+                      callback?.();
+                      return;
+                    }
+                    terminalDelivered = true;
+                    // A native run's answer was resolved from the server's
+                    // committed publication decision before this event was
+                    // queued (see resolveTerminalEvent).
+                    const pending = payload.finalResponsePending === true;
+                    const failedPublication = payload.finalResponseFailed === true;
                     notifyWorker("agents.sessions.event", {
                       sessionId: params.sessionId,
                       runId: run.id,
                       seq: 0,
-                      eventType: status === "succeeded" ? "done" : "error",
+                      eventType: status === "succeeded" && !pending && !failedPublication ? "done" : "error",
                       stream: "system",
-                      message: status === "succeeded"
-                        ? (typeof payload.finalText === "string" ? payload.finalText : null)
-                        : (typeof payload.error === "string" && payload.error ? `Run ${status}: ${payload.error}` : `Run ${status}`),
+                      message: failedPublication
+                        ? "Run succeeded but its final response publication failed"
+                        : pending
+                          ? "Run succeeded but its final response was not published"
+                          : status === "succeeded"
+                            ? (typeof payload.finalText === "string" ? payload.finalText : null)
+                            : (typeof payload.error === "string" && payload.error ? `Run ${status}: ${payload.error}` : `Run ${status}`),
                       payload: payload,
                     });
                     cleanup();
@@ -3726,9 +3816,44 @@ export function buildHostServices(
               failDelivery();
             },
           });
+          // A native run's `succeeded` precedes its committed publication
+          // decision, so the status event's own finalText can be early or
+          // partial. Resolve the canonical answer first, then queue the event.
+          const resolveTerminalEvent = async (event: import("@paperclipai/shared").LiveEvent) => {
+            const payload = event.payload as Record<string, unknown>;
+            if (event.type !== "heartbeat.run.status" || payload.status !== "succeeded") return event;
+            if (!active || terminalDelivered) return event;
+            try {
+              const canonical = await readCanonicalFinalResponse(db, {
+                runId: run.id,
+                companyId,
+                isActive: () => active && !terminalDelivered,
+              });
+              if (canonical.kind === "text") {
+                return { ...event, payload: { ...payload, finalText: canonical.text, canonicalFinalResponse: true } };
+              }
+              if (canonical.kind === "failed") {
+                return { ...event, payload: { ...payload, finalText: null, finalResponseFailed: true, canonicalFinalResponse: true } };
+              }
+              if (canonical.kind === "pending") {
+                return { ...event, payload: { ...payload, finalText: null, finalResponsePending: true, canonicalFinalResponse: true } };
+              }
+            } catch (err) {
+              logger.warn({ err, pluginId, runId: run.id }, "plugin session final response read failed");
+              return { ...event, payload: { ...payload, finalText: null, finalResponsePending: true, canonicalFinalResponse: true } };
+            }
+            return event;
+          };
+          // Events stay ordered: each waits for the previous one's resolution.
+          let enqueueTail: Promise<void> = Promise.resolve();
+          const enqueueResolved = (event: import("@paperclipai/shared").LiveEvent) => {
+            enqueueTail = enqueueTail
+              .then(async () => { if (active) delivery.enqueue(await resolveTerminalEvent(event)); })
+              .catch((err) => { logger.warn({ err, pluginId, runId: run.id }, "plugin session event enqueue failed"); });
+          };
           const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
             if (event.payload.runId === run.id &&
-                ["heartbeat.run.log", "heartbeat.run.event", "heartbeat.run.status"].includes(event.type)) delivery.enqueue(event);
+                ["heartbeat.run.log", "heartbeat.run.event", "heartbeat.run.status"].includes(event.type)) enqueueResolved(event);
           });
           const stopDelivery = () => { active = false; delivery.dispose(); unsubscribe(); };
 
@@ -3740,7 +3865,7 @@ export function buildHostServices(
               .from(heartbeatRuns)
               .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)));
             if (current && typeof current.status === "string" && TERMINAL_STATUSES.has(current.status)) {
-              delivery.enqueue({
+              enqueueResolved({
                 id: 0,
                 type: "heartbeat.run.status",
                 companyId,

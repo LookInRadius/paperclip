@@ -29,6 +29,7 @@ import {
   QUERY_PROMPT,
 } from "../src/templates.js";
 import { SettingsPage, SidebarLink, WikiPage, WikiRouteSidebar } from "../src/ui/index.js";
+import { applyQueryStreamEvent, reconcileQueryThread } from "../src/ui/app.js";
 import plugin from "../src/worker.js";
 import { OPERATION_ORIGIN_KIND, type WikiSkillResource } from "../src/wiki.js";
 
@@ -3690,6 +3691,235 @@ Duplicate headings receive stable suffixes.
       .map((e) => e.params?.[2]);
     expect(statuses.at(-1)).toBe("done");
     expect(statuses).not.toContain("running");
+  });
+
+  it("enforces full terminal idempotency: single issue comment, deduplicated run_ids, and no status rollback on duplicate or late events", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    const commentCalls: Array<{ issueId: string; body: string }> = [];
+    const originalCreateComment = harness.ctx.issues.createComment.bind(harness.ctx.issues);
+    harness.ctx.issues.createComment = async (issueId, body, companyId) => {
+      commentCalls.push({ issueId, body });
+      return originalCreateComment(issueId, body, companyId);
+    };
+    const issueUpdateCalls: Array<{ issueId: string; patch: Record<string, unknown> }> = [];
+    const originalUpdateIssue = harness.ctx.issues.update.bind(harness.ctx.issues);
+    harness.ctx.issues.update = async (issueId, patch, companyId) => {
+      issueUpdateCalls.push({ issueId, patch: patch as Record<string, unknown> });
+      return originalUpdateIssue(issueId, patch, companyId);
+    };
+    const streamEvents: Array<Record<string, unknown>> = [];
+    let closeCount = 0;
+    harness.ctx.streams.emit = (_channel, event) => { streamEvents.push(event as Record<string, unknown>); };
+    harness.ctx.streams.close = () => { closeCount += 1; };
+
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.performAction<{ sessionId: string; runId: string; operationId: string; issue: { id: string } }>(
+      "start-query", { companyId: COMPANY_ID, question: "Idempotency?" },
+    );
+
+    // Deliver done twice, followed by a late chunk and a late error.
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId, seq: 1, eventType: "done", stream: "system",
+      message: "Final canonical text", payload: { finalText: "Final canonical text", canonicalFinalResponse: true },
+    });
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId, seq: 2, eventType: "done", stream: "system",
+      message: "Duplicate terminal text", payload: { finalText: "Duplicate terminal text", canonicalFinalResponse: true },
+    });
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId, seq: 3, eventType: "chunk", stream: "stdout",
+      message: "late chunk", payload: null,
+    });
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId, seq: 4, eventType: "error", stream: "system",
+      message: "late error", payload: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Comment created exactly once on the hidden issue.
+    expect(commentCalls).toHaveLength(1);
+    expect(commentCalls[0]).toMatchObject({ issueId: result.issue.id, body: expect.stringContaining("Final canonical text") });
+
+    // Stream closed once and terminal query.done emitted once.
+    expect(closeCount).toBe(1);
+    expect(streamEvents.filter((event) => event.type === "query.done" || event.type === "query.error")).toHaveLength(1);
+
+    // Hidden issue transitioned to done exactly once (only initial originRunId update + one terminal update).
+    const terminalIssueUpdates = issueUpdateCalls.filter((call) => call.patch.status === "done" || call.patch.status === "blocked");
+    expect(terminalIssueUpdates).toHaveLength(1);
+    expect(terminalIssueUpdates[0]?.patch).toMatchObject({ status: "done", originRunId: result.runId });
+
+    // SQL-level idempotency guards in wiki_operations and wiki_query_sessions.
+    const opUpdates = harness.dbExecutes.filter((e) => /UPDATE .*wiki_operations/.test(e.sql) && e.params?.[1] === result.operationId);
+    expect(opUpdates.map((e) => e.params?.[2])).toEqual(["running", "done"]);
+    for (const opUpdate of opUpdates) {
+      expect(opUpdate.sql).toContain("CASE WHEN status IN ('done', 'failed') THEN status ELSE $3 END");
+      expect(opUpdate.sql).toContain("run_ids @> $4::jsonb");
+    }
+    const sessionUpdates = harness.dbExecutes.filter((e) => /UPDATE .*wiki_query_sessions/.test(e.sql) && e.params?.[1] === result.operationId);
+    expect(sessionUpdates).toHaveLength(1);
+    expect(sessionUpdates[0]?.sql).toContain("AND status = 'active'");
+  });
+
+  it("never falls back to raw streamed chunks when a native run commits a canonical empty response", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    const streamEvents: Array<Record<string, unknown>> = [];
+    harness.ctx.streams.emit = (_channel, event) => { streamEvents.push(event as Record<string, unknown>); };
+    await plugin.definition.setup(harness.ctx);
+
+    const result = await harness.performAction<{ sessionId: string; runId: string; operationId: string }>(
+      "start-query", { companyId: COMPANY_ID, question: "No publication?" },
+    );
+
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId, seq: 1, eventType: "chunk", stream: "stdout",
+      message: "raw intermediate reasoning chunk", payload: null,
+    });
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId, seq: 2, eventType: "done", stream: "system",
+      message: null, payload: { finalText: null, canonicalFinalResponse: true },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const doneEvent = streamEvents.find((event) => event.type === "query.done");
+    expect(doneEvent).toMatchObject({ type: "query.done", answer: "", canonicalFinalResponse: true });
+  });
+
+  it("independently recovers Ask query entries across concurrent execution, page reload, and pre-subscription completion", async () => {
+    // 1. Pre-subscription error returns exact diagnostic in startQuery result and persists question+errorMessage.
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    const originalSend = harness.ctx.agents.sessions.sendMessage.bind(harness.ctx.agents.sessions);
+    harness.ctx.agents.sessions.sendMessage = async (sessionId, companyId, opts) => {
+      const receipt = await originalSend(sessionId, companyId, opts);
+      (opts as { onEvent?: (e: unknown) => void }).onEvent?.({
+        runId: receipt.runId, seq: 1, eventType: "error", stream: "system",
+        message: "Run failed: provider error", payload: null,
+      });
+      return receipt;
+    };
+    await plugin.definition.setup(harness.ctx);
+    const fastFail = await harness.performAction<{ status: string; errorMessage?: string; operationId: string }>(
+      "start-query", { companyId: COMPANY_ID, question: "Fast fail?" },
+    );
+    expect(fastFail).toMatchObject({ status: "failed", errorMessage: "Run failed: provider error" });
+    const insertOp = harness.dbExecutes.find((e) => /INSERT INTO .*wiki_operations/.test(e.sql) && e.params?.[0] === fastFail.operationId);
+    expect(String(insertOp?.params?.[8])).toContain('"question":"Fast fail?"');
+
+    // 2. Reload / reopen Ask tab restores multiple persisted queries in chronological order without duplicates.
+    const persistedOps = [
+      {
+        id: "op-2",
+        operationType: "query",
+        status: "running",
+        hiddenIssueId: "issue-2",
+        hiddenIssueIdentifier: "WIKI-2",
+        hiddenIssueTitle: "Query 2",
+        hiddenIssueStatus: "in_progress",
+        projectId: null,
+        runIds: ["run-2"],
+        costCents: 0,
+        warnings: [],
+        affectedPages: [],
+        metadata: { question: "Second question?" },
+        createdAt: "2026-12-19T10:02:00.000Z",
+        updatedAt: "2026-12-19T10:02:00.000Z",
+      },
+      {
+        id: "op-1",
+        operationType: "query",
+        status: "done",
+        hiddenIssueId: "issue-1",
+        hiddenIssueIdentifier: "WIKI-1",
+        hiddenIssueTitle: "Query 1",
+        hiddenIssueStatus: "done",
+        projectId: null,
+        runIds: ["run-1"],
+        costCents: 0,
+        warnings: [],
+        affectedPages: [],
+        metadata: { question: "First question?", answer: "First persisted answer" },
+        createdAt: "2026-12-19T10:01:00.000Z",
+        updatedAt: "2026-12-19T10:01:30.000Z",
+      },
+      {
+        id: "op-3",
+        operationType: "query",
+        status: "failed",
+        hiddenIssueId: "issue-3",
+        hiddenIssueIdentifier: "WIKI-3",
+        hiddenIssueTitle: "Query 3",
+        hiddenIssueStatus: "blocked",
+        projectId: null,
+        runIds: ["run-3"],
+        costCents: 0,
+        warnings: ["Run failed: timeout"],
+        affectedPages: [],
+        metadata: { question: "Third question?", errorMessage: "Run failed: timeout" },
+        createdAt: "2026-12-19T10:03:00.000Z",
+        updatedAt: "2026-12-19T10:03:10.000Z",
+      },
+    ];
+    const restored = reconcileQueryThread([], persistedOps);
+    expect(restored.map((e) => [e.operationId, e.status, e.prompt, e.answer, e.errorMessage])).toEqual([
+      ["op-1", "done", "First question?", "First persisted answer", undefined],
+      ["op-2", "running", "Second question?", "", undefined],
+      ["op-3", "error", "Third question?", "", "Run failed: timeout"],
+    ]);
+    // Re-running reconcile with identical persisted ops returns the same reference (no duplicates).
+    expect(reconcileQueryThread(restored, persistedOps)).toBe(restored);
+
+    // 3. Concurrent execution isolation: two asks running concurrently; stream event for op-b
+    //    must update ONLY op-b (even when fallbackEntryId points to op-a after activeEntry shifts),
+    //    and persisted poll settles op-a independently.
+    const concurrentStart = [
+      {
+        id: "q-1", prompt: "Q-A", operationId: "op-a", querySessionId: "op-a",
+        hiddenIssueIdentifier: "WIKI-10", channel: "llm-wiki:query:op-a",
+        status: "running" as const, createdAt: "2026-12-19T10:05:00.000Z", answer: "",
+      },
+      {
+        id: "q-2", prompt: "Q-B", operationId: "op-b", querySessionId: "op-b",
+        hiddenIssueIdentifier: "WIKI-11", channel: "llm-wiki:query:op-b",
+        status: "running" as const, createdAt: "2026-12-19T10:05:01.000Z", answer: "raw chunk",
+      },
+    ];
+    const afterBDone = applyQueryStreamEvent(
+      concurrentStart,
+      { type: "query.done", operationId: "op-b", answer: "Canonical B", canonicalFinalResponse: true },
+      "q-1", // simulates activeEntry having switched to q-1 while stream.lastEvent still holds op-b's event
+    );
+    expect(afterBDone[0]).toMatchObject({ operationId: "op-a", status: "running", answer: "" });
+    expect(afterBDone[1]).toMatchObject({ operationId: "op-b", status: "done", answer: "Canonical B" });
+
+    // Late chunk for already-settled op-b must never roll it back to running.
+    const afterLateChunk = applyQueryStreamEvent(
+      afterBDone,
+      { type: "agent.event", operationId: "op-b", eventType: "chunk", stream: "stdout", message: "late noise" },
+      "q-2",
+    );
+    expect(afterLateChunk).toBe(afterBDone);
+
+    // Persisted refresh settles op-a independently (e.g. finished before stream subscribed / while stream followed op-b),
+    // and never rolls back op-b even if the poll response still had stale status "running" for op-b.
+    const afterPoll = reconcileQueryThread(afterBDone, [
+      {
+        ...persistedOps[1]!,
+        id: "op-a",
+        status: "done",
+        metadata: { question: "Q-A", answer: "Canonical A from DB" },
+      },
+      {
+        ...persistedOps[0]!,
+        id: "op-b",
+        status: "running",
+        metadata: { question: "Q-B" },
+      },
+    ]);
+    expect(afterPoll[0]).toMatchObject({ operationId: "op-a", status: "done", answer: "Canonical A from DB" });
+    expect(afterPoll[1]).toMatchObject({ operationId: "op-b", status: "done", answer: "Canonical B" });
   });
 
   it("files a streamed query answer as a page through a hidden file-as-page operation", async () => {

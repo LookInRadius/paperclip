@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { publishLiveEvent } from "../services/live-events.js";
-import { heartbeatRuns, issues as issuesTable } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues as issuesTable } from "@paperclipai/db";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { readCanonicalFinalResponse } from "../services/plugin-session-final-response.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { homedir } from "node:os";
 import { setImmediate } from "node:timers/promises";
@@ -262,15 +263,26 @@ describe("plugin agent sessions", () => {
     services.dispose();
   });
 
-  function createReconcileDb(session: { id: string; companyId: string; agentId: string; taskKey: string },
-    run: Record<string, unknown> | null, issue: Record<string, unknown> | null = null) {
-    const rowsFor = (table: unknown) => table === heartbeatRuns ? (run ? [run] : [])
-      : table === issuesTable ? (issue ? [issue] : []) : [session];
-    return { select: () => ({ from: (table: unknown) => {
-      const query: Record<string, unknown> = { where: () => query, for: () => query, limit: () => query, orderBy: () => query,
-        then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rowsFor(table)).then(resolve) };
-      return query;
-    } }) } as never;
+  function createReconcileDb(
+    session: { id: string; companyId: string; agentId: string; taskKey: string },
+    run: Record<string, unknown> | null,
+    issue: Record<string, unknown> | null = null,
+    comments: Array<Record<string, unknown>> = [],
+  ) {
+    const state = { run, issue, comments };
+    const rowsFor = (table: unknown) => table === heartbeatRuns ? (state.run ? [state.run] : [])
+      : table === issuesTable ? (state.issue ? [state.issue] : [])
+      : table === issueComments ? state.comments
+      : [session];
+    const db = {
+      state,
+      select: () => ({ from: (table: unknown) => {
+        const query: Record<string, unknown> = { where: () => query, for: () => query, limit: () => query, orderBy: () => query,
+          then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rowsFor(table)).then(resolve) };
+        return query;
+      } }),
+    };
+    return db;
   }
 
   it("delivers a terminal run that finished before the subscription existed", async () => {
@@ -280,11 +292,32 @@ describe("plugin agent sessions", () => {
     const db = createReconcileDb(session, { id: "run-1", agentId: "agent-1", companyId: "company-1", status: "succeeded",
       invocationSource: "automation", triggerDetail: "system", error: null, errorCode: null, startedAt: null, finishedAt: null,
       contextSnapshot: {}, resultJson: { summary: "Fast canonical answer" } });
-    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
+    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
     try {
       await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q" });
       await vi.waitFor(() => expect(notifyWorker).toHaveBeenCalled());
       expect(notifyWorker.mock.calls.at(-1)![1]).toMatchObject({ eventType: "done", runId: "run-1", sessionId: session.id });
+    } finally { services.dispose(); }
+  });
+
+  it("delivers a terminal event at most once even when both live event and DB reconciliation report it", async () => {
+    const session = { id: "session-1", companyId: "company-1", agentId: "agent-1", taskKey: "plugin:paperclip.gateway:session:session-1" };
+    mockWakeup.mockResolvedValue({ id: "run-1" });
+    const notifyWorker = vi.fn();
+    const db = createReconcileDb(session, { id: "run-1", agentId: "agent-1", companyId: "company-1", status: "succeeded",
+      invocationSource: "automation", triggerDetail: "system", error: null, errorCode: null, startedAt: null, finishedAt: null,
+      contextSnapshot: {}, resultJson: { summary: "Once-only answer" } });
+    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
+    try {
+      await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q" });
+      publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.status",
+        payload: { runId: "run-1", status: "succeeded", finalText: "Duplicate live answer" } });
+      publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.log",
+        payload: { runId: "run-1", seq: 9, chunk: "late noise" } });
+      await vi.waitFor(() => expect(notifyWorker).toHaveBeenCalled());
+      await setImmediate();
+      const doneCalls = notifyWorker.mock.calls.filter(([, payload]) => payload.eventType === "done");
+      expect(doneCalls).toHaveLength(1);
     } finally { services.dispose(); }
   });
 
@@ -295,7 +328,7 @@ describe("plugin agent sessions", () => {
     const db = createReconcileDb(session, { id: "run-1", agentId: "agent-1", companyId: "company-1", status: "failed",
       invocationSource: "automation", triggerDetail: "system", error: "boom", errorCode: "x", startedAt: null, finishedAt: null,
       contextSnapshot: {}, resultJson: null });
-    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
+    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
     try {
       await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q" });
       await vi.waitFor(() => expect(notifyWorker).toHaveBeenCalled());
@@ -303,7 +336,7 @@ describe("plugin agent sessions", () => {
     } finally { services.dispose(); }
   });
 
-  it("does not forward system lifecycle events as answer chunks", async () => {
+  it("does not forward system lifecycle or tool diagnostic events as answer chunks", async () => {
     const session = { id: "session-1", companyId: "company-1", agentId: "agent-1", taskKey: "plugin:paperclip.gateway:session:session-1" };
     mockWakeup.mockResolvedValue({ id: "run-1" });
     const notifyWorker = vi.fn();
@@ -312,11 +345,131 @@ describe("plugin agent sessions", () => {
       await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q" });
       publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.event", payload: { runId: "run-1", seq: 1, stream: "system", message: "lifecycle noise" } });
       publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.event", payload: { runId: "run-1", seq: 2, eventType: "run.presentation.resolved", message: "presentation" } });
-      publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.event", payload: { runId: "run-1", seq: 3, stream: "stdout", message: "real" } });
+      publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.event", payload: { runId: "run-1", seq: 3, eventType: "semantic_tool.input", message: "tool args" } });
+      publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.event", payload: { runId: "run-1", seq: 4, eventType: "semantic_tool.result", message: "tool result" } });
+      publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.event", payload: { runId: "run-1", seq: 5, eventType: "harness.diagnostic", message: "diagnostic" } });
+      publishLiveEvent({ companyId: session.companyId, type: "heartbeat.run.event", payload: { runId: "run-1", seq: 6, stream: "stdout", message: "real" } });
       await vi.waitFor(() => expect(notifyWorker).toHaveBeenCalledOnce());
       await setImmediate();
       expect(notifyWorker).toHaveBeenCalledOnce();
       expect(notifyWorker.mock.calls[0][1]).toMatchObject({ eventType: "chunk", message: "real" });
+    } finally { services.dispose(); }
+  });
+
+  it("waits for a native run's committed publication decision and delivers the canonical comment instead of premature text", async () => {
+    const session = { id: "session-1", companyId: "company-1", agentId: "agent-1", taskKey: "plugin:paperclip.gateway:session:session-1" };
+    mockWakeup.mockResolvedValue({ id: "run-native-1" });
+    const notifyWorker = vi.fn();
+    const db = createReconcileDb(
+      session,
+      {
+        id: "run-native-1",
+        agentId: "agent-1",
+        companyId: "company-1",
+        status: "running",
+        runtimeMode: "native",
+        nativePhase: "finalizing",
+        contextSnapshot: {},
+        resultJson: { summary: "premature partial text" },
+      },
+      null,
+      [],
+    );
+    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
+    try {
+      await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q" });
+      db.state.run = {
+        ...db.state.run!,
+        status: "succeeded",
+        nativePhase: "finalizing",
+        resultJson: { summary: "premature partial text" },
+      };
+      publishLiveEvent({
+        companyId: session.companyId,
+        type: "heartbeat.run.status",
+        payload: { runId: "run-native-1", status: "succeeded", finalText: "premature partial text" },
+      });
+      // Give the poller one tick while presentation is still undecided: must not emit premature text.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(notifyWorker).not.toHaveBeenCalled();
+
+      // Now commit the server's publication decision and comment.
+      db.state.comments = [{ id: "comment-1", companyId: session.companyId, body: "Canonical committed answer" }];
+      db.state.run = {
+        ...db.state.run!,
+        nativePhase: "committed",
+        resultJson: {
+          summary: "premature partial text",
+          presentationDecision: {
+            schema: "paperclip.run_presentation_decision.v1",
+            commentAction: "create",
+            commentId: "comment-1",
+          },
+        },
+      };
+      await vi.waitFor(() => expect(notifyWorker).toHaveBeenCalledOnce(), { timeout: 2_000 });
+      expect(notifyWorker.mock.calls[0][1]).toMatchObject({
+        eventType: "done",
+        runId: "run-native-1",
+        message: "Canonical committed answer",
+        payload: expect.objectContaining({
+          finalText: "Canonical committed answer",
+          canonicalFinalResponse: true,
+        }),
+      });
+    } finally { services.dispose(); }
+  });
+
+  it("reports an explicit error when a native run's server publication fails or never commits in time", async () => {
+    const session = { id: "session-1", companyId: "company-1", agentId: "agent-1", taskKey: "plugin:paperclip.gateway:session:session-1" };
+    mockWakeup.mockResolvedValue({ id: "run-native-fail" });
+    const notifyWorker = vi.fn();
+    const db = createReconcileDb(session, {
+      id: "run-native-fail",
+      agentId: "agent-1",
+      companyId: "company-1",
+      status: "running",
+      runtimeMode: "native",
+      nativePhase: "finalizing",
+      contextSnapshot: {},
+      resultJson: {},
+    });
+    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
+    try {
+      await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q" });
+      db.state.run = {
+        ...db.state.run!,
+        status: "succeeded",
+        nativePhase: "committed",
+        resultJson: { responsePublication: { state: "failed" } },
+      };
+      publishLiveEvent({
+        companyId: session.companyId,
+        type: "heartbeat.run.status",
+        payload: { runId: "run-native-fail", status: "succeeded", finalText: "should not be used" },
+      });
+      await vi.waitFor(() => expect(notifyWorker).toHaveBeenCalledOnce(), { timeout: 2_000 });
+      expect(notifyWorker.mock.calls[0][1]).toMatchObject({
+        eventType: "error",
+        message: "Run succeeded but its final response publication failed",
+      });
+
+      // Timeout boundary check directly on readCanonicalFinalResponse.
+      const pendingDb = createReconcileDb(session, {
+        id: "run-native-pending",
+        agentId: "agent-1",
+        companyId: "company-1",
+        status: "succeeded",
+        runtimeMode: "native",
+        nativePhase: "finalizing",
+        resultJson: { summary: "premature" },
+      });
+      await expect(readCanonicalFinalResponse(pendingDb as never, {
+        runId: "run-native-pending",
+        companyId: session.companyId,
+        waitMs: 15,
+        pollMs: 5,
+      })).resolves.toEqual({ kind: "pending" });
     } finally { services.dispose(); }
   });
 
@@ -334,23 +487,51 @@ describe("plugin agent sessions", () => {
     } finally { services.dispose(); }
   });
 
-  it("binds the run to the requested issue and rejects issues outside the company", async () => {
+  it("binds the run to an authorized plugin issue and rejects unauthorized, foreign, unassigned, or non-wakeable issues", async () => {
     const session = { id: "session-1", companyId: "company-1", agentId: "agent-1", taskKey: "plugin:paperclip.gateway:session:session-1" };
     mockWakeup.mockReset().mockResolvedValue({ id: "run-1" });
-    const issue = { id: "issue-1", companyId: "company-1", title: "t", status: "todo" };
-    const services = buildHostServices(createReconcileDb(session, null, issue), "plugin-record-id", "paperclip.gateway", createEventBusStub(), vi.fn());
-    const other = services;
+    const validIssue = {
+      id: "issue-1",
+      companyId: "company-1",
+      title: "t",
+      status: "todo",
+      assigneeAgentId: "agent-1",
+      assigneeUserId: null,
+      hiddenAt: null,
+      originKind: "plugin:paperclip.gateway:operation:query",
+    };
+    const db = createReconcileDb(session, null, validIssue);
+    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), vi.fn());
     try {
-      mockGetIssueById.mockResolvedValue(issue);
+      mockGetIssueById.mockResolvedValue(validIssue);
       await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q", issueId: "issue-1" });
       expect(mockWakeup).toHaveBeenCalledWith("agent-1", expect.objectContaining({
         payload: { prompt: "q", issueId: "issue-1" },
         contextSnapshot: expect.objectContaining({ issueId: "issue-1", taskId: "issue-1" }),
       }));
-      mockWakeup.mockClear();
-      mockGetIssueById.mockResolvedValue({ ...issue, companyId: "company-2" });
-      await expect(other.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q", issueId: "issue-1" })).rejects.toThrow();
-      expect(mockWakeup).not.toHaveBeenCalled();
+
+      const rejectedCases: Array<[string, Record<string, unknown>, RegExp]> = [
+        ["other company", { ...validIssue, companyId: "company-2" }, /company|not found/i],
+        ["unassigned", { ...validIssue, assigneeAgentId: null }, /not assigned to this session's agent/i],
+        ["different agent", { ...validIssue, assigneeAgentId: "agent-2" }, /not assigned to this session's agent/i],
+        ["assigned to user", { ...validIssue, assigneeUserId: "user-1" }, /assigned to a user/i],
+        ["hidden issue", { ...validIssue, hiddenAt: new Date() }, /hidden issue/i],
+        ["non-plugin origin", { ...validIssue, originKind: null }, /not created by this plugin/i],
+        ["other plugin origin", { ...validIssue, originKind: "plugin:other.plugin:operation:query" }, /not created by this plugin/i],
+        ["done status", { ...validIssue, status: "done" }, /cannot start a run/i],
+        ["cancelled status", { ...validIssue, status: "cancelled" }, /cannot start a run/i],
+        ["backlog status", { ...validIssue, status: "backlog" }, /cannot start a run/i],
+      ];
+
+      for (const [_label, badIssue, pattern] of rejectedCases) {
+        mockWakeup.mockClear();
+        db.state.issue = badIssue;
+        mockGetIssueById.mockResolvedValue(badIssue);
+        await expect(
+          services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q", issueId: "issue-1" }),
+        ).rejects.toThrow(pattern);
+        expect(mockWakeup).not.toHaveBeenCalled();
+      }
     } finally { services.dispose(); }
   });
 });

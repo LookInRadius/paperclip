@@ -46,7 +46,12 @@ import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
-import { assignedWorkSweep, type AssignedWorkDeps } from "./assigned-work-sweep.js";
+import {
+  assignedWorkSweep,
+  isPluginOperationInLaunchGrace,
+  PLUGIN_OPERATION_LAUNCH_GRACE_MS,
+  type AssignedWorkDeps,
+} from "./assigned-work-sweep.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
@@ -5859,6 +5864,12 @@ export function recoveryService(
           // as stranded).
           if (await isOnboardingFirstTaskAwaitingUser(issue)) {
             result.onboardingFirstTaskExempted += 1;
+            continue;
+          }
+
+          if (isPluginOperationInLaunchGrace(issue, new Date())) {
+            opts?.onDeferredDeadline?.(issue.createdAt.getTime() + PLUGIN_OPERATION_LAUNCH_GRACE_MS);
+            result.skipped += 1;
             continue;
           }
 

@@ -86,6 +86,24 @@ const UNCHANGED_REFUSAL_CHAIN = 9;
 const OPEN_STATUSES = ["todo", "in_progress", "blocked"] as const;
 const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
 const DEFERRED_WAKE_PENDING_BOUND_MS = 5 * 60_000;
+/**
+ * A plugin creates its operation issue (assigned, `todo`) and only then starts
+ * the run through its own agent session. The sweep leaves a fresh plugin
+ * operation to that launch for this long; an abandoned one (plugin crashed
+ * between the two steps) is picked up afterwards like any stranded task.
+ */
+export const PLUGIN_OPERATION_LAUNCH_GRACE_MS = 60_000;
+export function isPluginOperationInLaunchGrace(
+  issue: { originKind?: string | null; createdAt?: Date | null },
+  at: Date,
+): boolean {
+  return (
+    typeof issue.originKind === "string" &&
+    /^plugin:[^:]+:operation(?::|$)/.test(issue.originKind) &&
+    issue.createdAt instanceof Date &&
+    issue.createdAt.getTime() > at.getTime() - PLUGIN_OPERATION_LAUNCH_GRACE_MS
+  );
+}
 export { PENDING_CONTINUATION_BOUND_MS };
 const NON_TERMINAL_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 const NATIVE_PENDING_RECOVERY_STATES = ["awaiting_evidence", "awaiting_runner_reattach", "resuming_session", "bootstrap_incomplete"];
@@ -586,6 +604,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       isNull(issues.assigneeUserId),
       isNull(issues.hiddenAt),
       isNull(issues.conversationAgentId),
+      sql`not (coalesce(${issues.originKind}, '') like 'plugin:%:operation%'
+        and ${issues.createdAt} > ${new Date(at.getTime() - PLUGIN_OPERATION_LAUNCH_GRACE_MS).toISOString()}::timestamptz)`,
       sql`(coalesce(${issues.originKind}, '') <> 'chat_channel'
         or (${issues.status} = 'blocked' and ${latestRunFailedBeforeProviderWork(at)}))`,
       sql`(${issues.status} <> 'blocked' or coalesce(${issues.blockedTransitionAt}, ${issues.updatedAt}) > ${new Date(at.getTime() - STALE_BLOCK_MS).toISOString()}::timestamptz)`,
