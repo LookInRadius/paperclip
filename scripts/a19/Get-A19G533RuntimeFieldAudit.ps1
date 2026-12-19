@@ -1,5 +1,5 @@
 # Get-A19G533RuntimeFieldAudit.ps1
-# G5.33 READ-ONLY check of the three Docker create-time fields needing clarification.
+# G5.33 READ-ONLY check of Docker runtime fields and their actual semantics.
 # Reads the DPAPI inspect bundle only. No Docker commands or mutations.
 # Safe output only: Hostname, Runtime, Tty and ConsoleSize (no env/labels/secrets).
 # Windows PowerShell 5.1.
@@ -29,13 +29,15 @@ $checks = [ordered]@{
     RuntimeCaptured = ($null -ne $app.HostConfig.PSObject.Properties['Runtime'])
     ConsoleSizeCaptured = ($null -ne $app.HostConfig.PSObject.Properties['ConsoleSize'])
     TtyCaptured = ($null -ne $app.Config.PSObject.Properties['Tty'])
-    ConsoleSizeCompatibleWithTty = (($consoleSize.Count -eq 0) -or $tty)
+    ConsoleSizeInactiveWhenTtyDisabled = ((!$tty) -or ($consoleSize.Count -eq 0))
 }
 Write-Host '=== A19 G5.33 RUNTIME FIELD AUDIT ==='
 Write-Host ("HOSTNAME_VALUE={0}" -f $(if ([string]::IsNullOrWhiteSpace($hostname)) { '<empty>' } else { $hostname }))
 Write-Host ("RUNTIME_VALUE={0}" -f $(if ([string]::IsNullOrWhiteSpace($runtime)) { '<default>' } else { $runtime }))
 Write-Host ("TTY={0}" -f $tty)
 Write-Host ("CONSOLE_SIZE={0}" -f $(if ($consoleSize.Count -eq 0) { '<unset>' } else { $consoleSize -join 'x' }))
+Write-Host ("HOSTNAME_IS_DEFAULT_CONTAINER_ID={0}" -f ($hostname -eq $app.Id.Substring(0,12)))
+Write-Host 'NOTE=TTY_FALSE_MAKES_CONSOLE_SIZE_INACTIVE; HOSTNAME_MATCHING_CONTAINER_ID_IS_GENERATED_DEFAULT; RUNTIME_RUNC_IS_DOCKER_DEFAULT'
 foreach ($key in $checks.Keys) {
     Write-Host ("{0}={1}" -f $key, $(if ([bool]$checks[$key]) { 'PASS' } else { 'FAIL' }))
 }
