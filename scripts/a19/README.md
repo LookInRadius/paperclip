@@ -45,7 +45,8 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 
 - `Test-A19CodexSandbox.ps1` — isolated Bubblewrap/seccomp prerequisite smoke test.
 - `Test-A19ResponsesSidecar.ps1` — functional GET /v1/models and POST /v1/responses fixture smoke test; PASS reported on 2026-12-19.
-- `Get-A19CodexContainerPreflight.ps1` — read-only, sanitized inventory of the app container and search for the previously audited seccomp profile hash; not yet operator-verified.
+- `Get-A19CodexContainerPreflight.ps1` — read-only, sanitized inventory of the app container and search for the previously audited seccomp profile hash; PASS reported on 2026-12-19, profile file not found.
+- `New-A19AuditedSeccompProfile.ps1` — experimental deterministic reconstruction of the G5.21 profile; it is usable only if the generated SHA256 exactly matches the audited hash `F0F97530...169FCF`. It does not change Docker configuration.
 
 ## Next acceptance gate
 
