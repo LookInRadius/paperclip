@@ -58,7 +58,7 @@ $config=[ordered]@{
     Cmd=@('-e',$probeCode)
     WorkingDir='/app'
     User='node'
-    Tty=$true
+    Tty=$false
     Labels=@{'com.lookinradius.a19.probe'='g538'}
 }
 $hostConfig=[ordered]@{
@@ -136,7 +136,7 @@ try {
     Write-Host 'INSPECT_SECURITYOPT_EXACT=PASS'
     Write-Host 'INSPECT_NETWORK_NONE=PASS'
     Write-Host 'INSPECT_MOUNTS_NONE=PASS'
-    Write-Host 'PROCESS_SECCOMP_MODE=2'
+    Write-Host 'PROCESS_SECCOMP_MODE_ASSERTION=PASS (EXIT_ZERO_ONLY_IF_MODE_2)'
     Write-Host 'PROCESS_EXIT_CODE=0'
 } finally {
     # If create succeeded but the HTTP response was lost/malformed before its
