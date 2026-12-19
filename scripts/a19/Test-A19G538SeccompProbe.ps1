@@ -77,7 +77,7 @@ $bodyJson=Get-A19G538Json $body
 $bodyHash=Get-A19G538Hash ([Text.Encoding]::UTF8.GetBytes($bodyJson))
 
 Write-Host '=== A19 G5.38 DISPOSABLE SECCOMP PROBE ==='
-Write-Host 'MODE=PLAN_ONLY'
+if ($Execute) { Write-Host 'MODE=EXECUTE_DISPOSABLE_PROBE' } else { Write-Host 'MODE=PLAN_ONLY' }
 Write-Host 'IMAGE_ID=PINNED'
 Write-Host 'NETWORK=NONE'
 Write-Host 'MOUNTS=NONE'
@@ -92,8 +92,7 @@ Write-Host ("CREATE_BODY_SHA256={0}" -f $bodyHash)
 Write-Host ("CREATE_BODY_UTF8_BYTES={0}" -f [Text.Encoding]::UTF8.GetByteCount($bodyJson))
 Write-Host 'TARGET_RESOURCES=DISPOSABLE_PROBE_ONLY'
 Write-Host 'APP_SIDECAR_POSTGRES_NETWORK_VOLUMES=OUT_OF_SCOPE'
-Write-Host 'DOCKER_MUTATIONS=NONE'
-if (!$Execute) { Write-Host 'RESULT=PASS_A19_G538_PLAN_ONLY'; return }
+if (!$Execute) { Write-Host 'DOCKER_MUTATIONS=NONE'; Write-Host 'RESULT=PASS_A19_G538_PLAN_ONLY'; return }
 if ($ApprovalToken -cne $approvalExpected) { throw 'EXPLICIT_G538_APPROVAL_TOKEN_REQUIRED' }
 
 $api=Get-A19DockerApiVersion -TimeoutMs 10000
