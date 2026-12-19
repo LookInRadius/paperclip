@@ -1,6 +1,6 @@
 # A19 Paperclip lab operations
 
-This directory stores reusable, tested operational scripts for the Windows PowerShell 5.1 A19 Paperclip lab. Do not rely on chat history as the only copy of a working procedure.
+This directory stores reusable operational scripts for the Windows PowerShell 5.1 A19 Paperclip lab. Do not rely on chat history as the only copy of a working procedure.
 
 ## Current baseline
 
@@ -21,10 +21,13 @@ This directory stores reusable, tested operational scripts for the Windows Power
 - PostgreSQL dump and Paperclip home TAR backup were created and validated on 2026-12-19.
 - Bubblewrap binary exists in the image at:
   `/app/node_modules/.pnpm/@openai+codex@0.170.0-linux-x64/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex-resources/bwrap`
-- G5.17 full sandbox smoke test passed with a custom seccomp profile: user/PID/network/IPC/UTS namespaces, read-only root, writable /tmp bind, read and write test.
-- This smoke test does **not** prove that a full Paperclip Codex task succeeds.
+- G5.17 full sandbox smoke test passed with a custom seccomp profile: user/PID/network/IPC/UTS namespaces, read-only root, writable /tmp bind, and read/write checks.
+- G5.17 is a sandbox prerequisite test; it does **not** prove that a full Paperclip Codex task succeeds.
 - Do not use `dangerouslySkipPermissions`; Paperclip Runner explicitly rejects it.
 - Do not use privileged mode or weaken seccomp globally.
+- Responses Sidecar source was copied from the running container and SHA256-verified locally on 2026-12-19:
+  `ECEC31CBB1A2E9D02F97CDC056545832189E599BB92A1FD3726D064AFA059074`.
+- Sidecar currently shares the Paperclip app network namespace. Replacing the app changes its container ID and requires planned Sidecar reattachment.
 
 ## Operational rules
 
@@ -33,13 +36,13 @@ This directory stores reusable, tested operational scripts for the Windows Power
 3. Never print API keys, passwords, tokens, or full connection strings.
 4. Never remove or recreate PostgreSQL or Paperclip volumes as part of an app-container change.
 5. Do not restart SPBOKS, portal, demo, or unrelated containers.
-6. Keep the existing app and Sidecar relationship in mind: the Responses Sidecar uses the app container's network namespace. Replacing the app changes its container ID and requires a planned Sidecar reattachment.
-7. Do not recreate the app until its complete current configuration, mounts, network, environment, and rollback plan are captured.
-8. Keep backup artifacts outside the repository. Never commit database dumps, volumes, secrets, or local config.
+6. Do not recreate the app until its complete current configuration, mounts, network, environment, and rollback plan are captured.
+7. Keep backup artifacts outside the repository. Never commit database dumps, volumes, secrets, or local config.
+8. Clearly label scripts as verified, unverified, or experimental. Never describe a saved script as tested until the operator reports a successful run.
 
 ## Scripts
 
-- `Test-A19CodexSandbox.ps1` — isolated Bubblewrap/seccomp smoke test. This is a prerequisite check, not an end-to-end Paperclip acceptance test.
+- `Test-A19ResponsesSidecar.ps1` — functional GET /v1/models and POST /v1/responses fixture smoke test. Saved, awaiting execution; not yet verified.
 
 ## Next acceptance gate
 
