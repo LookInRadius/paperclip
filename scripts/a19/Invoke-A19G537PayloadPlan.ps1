@@ -82,9 +82,24 @@ if (@($hostConfig.Binds).Count -ne 1 -or $hostConfig.Binds[0] -notmatch 'papercl
 if ($hostConfig.PortBindings.'3100/tcp'[0].HostIp -ne '127.0.0.1' -or $hostConfig.PortBindings.'3100/tcp'[0].HostPort -ne '13100') { throw 'APP_PORT_BINDING_UNEXPECTED' }
 
 $known=@{}; foreach($n in $hostFields + @('SecurityOpt')) { $known[$n]=$true }
-$unknown=@($snapApp.HostConfig.PSObject.Properties | Where-Object { !$known.ContainsKey($_.Name) -and !($_.Name -eq 'ConsoleSize' -and $snapApp.Config.Tty -eq $false) -and $null -ne $_.Value -and (Get-A19Json $_.Value) -notin @('null','false','0','[]','{}','""') } | ForEach-Object { $_.Name })
+# These are daemon/runtime inspection metadata, not create-request HostConfig fields.
+# Validate their shape and snapshot/live parity, then deliberately omit them.
+$runtimeMetadata=@('MaskedPaths','ReadonlyPaths')
+foreach($n in $runtimeMetadata) {
+    $sp=$snapApp.HostConfig.PSObject.Properties[$n]
+    $lp=$live.HostConfig.PSObject.Properties[$n]
+    if ($null -ne $sp -or $null -ne $lp) {
+        if ($null -eq $sp -or $null -eq $lp) { throw ("RUNTIME_METADATA_PRESENCE_DRIFT_{0}" -f $n) }
+        if ($sp.Value -isnot [array] -or $lp.Value -isnot [array]) { throw ("RUNTIME_METADATA_TYPE_INVALID_{0}" -f $n) }
+        if ((Get-A19Json $sp.Value) -ne (Get-A19Json $lp.Value)) { throw ("RUNTIME_METADATA_DRIFT_{0}" -f $n) }
+        if (@($sp.Value | Where-Object { $_ -isnot [string] }).Count -gt 0) { throw ("RUNTIME_METADATA_ENTRY_TYPE_INVALID_{0}" -f $n) }
+        Write-Host ("{0}_RUNTIME_METADATA_OMITTED=PASS;COUNT={1}" -f $n,@($sp.Value).Count)
+    }
+}
 if ($snapApp.Config.Tty -ne $true -and $snapApp.HostConfig.PSObject.Properties['ConsoleSize']) { Write-Host 'INACTIVE_CONSOLE_SIZE_OMITTED=PASS' }
 if ($snapApp.Config.Tty -eq $true -and $snapApp.HostConfig.PSObject.Properties['ConsoleSize']) { throw 'TTY_ENABLED_CONSOLE_SIZE_REQUIRES_EXPLICIT_REVIEW' }
+$known['MaskedPaths']=$true; $known['ReadonlyPaths']=$true
+$unknown=@($snapApp.HostConfig.PSObject.Properties | Where-Object { !$known.ContainsKey($_.Name) -and !($_.Name -eq 'ConsoleSize' -and $snapApp.Config.Tty -eq $false) -and $null -ne $_.Value -and (Get-A19Json $_.Value) -notin @('null','false','0','[]','{}','""') } | ForEach-Object { $_.Name })
 if ($unknown.Count -gt 0) { Write-Host ('UNREVIEWED_HOSTCONFIG_FIELDS=' + ($unknown -join ',')); throw 'APP_HOSTCONFIG_HAS_UNREVIEWED_NONDEFAULT_FIELDS' }
 
 $create=[ordered]@{ Image=$imageId; name='paperclip-a19-test-app-g537-candidate'; HostConfig=$hostConfig; NetworkingConfig=@{ EndpointsConfig=@{ 'paperclip-a19-test-net'=@{} } } }
