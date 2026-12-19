@@ -95,3 +95,9 @@ Decision: stop creating serial diagnostic epochs. The next engineering artifact 
 - `A19_G536_PLAN_STAGE_CONTRACT.md` — defines the first non-mutating stage of the consolidated transaction runner: live GET-only inspect comparison, in-memory create-payload preparation, redacted output, and a hard block until seccomp profile delivery to Docker Desktop's Linux daemon is proven. Not another diagnostic checklist; it is the implementation contract for the runner.
 
 - `Invoke-A19G536Plan.ps1` — G5.36 read-only live Plan stage. Decrypts the approved DPAPI snapshot in memory, GET-inspects only the three pinned container IDs, compares restore-critical App/Sidecar fields, checks profile/source hashes, and emits redacted fingerprints. Sends no mutating Docker API methods. It deliberately ends `BLOCKED_A19_G536_SECCOMP_DELIVERY` because access to a Windows TEMP seccomp file by Docker Desktop's Linux daemon has not been proven; create payloads and Execute are not implemented.
+
+
+## G5.36 seccomp delivery correction
+
+- Docker CLI reads a custom seccomp profile on the Windows client and sends the JSON contents in `HostConfig.SecurityOpt` as `seccomp=<profile-json>`; it does not require the Linux daemon to open the Windows path. The same inline form is used by Moby when constructing custom seccomp options. See Docker docs and CLI/Moby implementation references in the engineering notes.
+- `Invoke-A19G536Plan.ps1` now validates the local profile JSON and prepares the inline option in memory, reporting only byte count and SHA256. This remains Plan-only: no create/start request is sent, and no claim is made that the profile is active until a controlled container create and runtime verification succeed.
