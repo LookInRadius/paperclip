@@ -69,4 +69,14 @@ After the App is recreated with the exact profile and health is confirmed, run o
 - the task completes and its result is persisted in Paperclip.
 
 Only then mark the Codex sandbox integration as working.
-\n- `Get-A19G533RuntimeFieldAudit.ps1` — focused read-only audit of `Hostname`, `Runtime`, `Tty`, and `ConsoleSize`. Initial operator run showed `Hostname=3a1bbe03ec63`, `Runtime=runc`, `Tty=False`, `ConsoleSize=58x171`. The initial compatibility assertion was incorrect: console size is inactive when TTY is disabled; hostname matching the container's short ID is Docker's generated default, not a stable application hostname; `runc` is the default runtime. Corrected script now reports these semantics rather than treating the inactive console size as a blocker. Commit `3496ab51dc784b2079f92e4a25b04632be5ca40a`.\n
+\n- `Get-A19G533RuntimeFieldAudit.ps1` — focused read-only audit of `Hostname`, `Runtime`, `Tty`, and `ConsoleSize`. Initial assertion corrected: console size is inactive when TTY is disabled; hostname matching the container short ID is Docker's generated default; `runc` is the default runtime. Operator reported `PASS_A19_G533_RUNTIME_AUDIT` with all 5 checks passing on 2026-12-19. Commit `3496ab51dc784b2079f92e4a25b04632be5ca40a`.
+
+## A19 G5.30–G5.33 acceptance and next action
+
+Operator-confirmed gates:
+- G5.30: all 18 preflight checks PASS.
+- G5.31: all 18 restore-audit checks PASS; 24 environment entries; zero labels.
+- G5.32: create compatibility inventory PASS; one persistent App mount; `ConsoleSize` flagged for semantic review.
+- G5.33: all 5 runtime-field checks PASS; `TTY=False`, so `ConsoleSize=58x171` is inactive; `Hostname` is Docker-generated short container ID; runtime `runc` is default.
+
+Decision: stop creating serial diagnostic epochs. The next engineering artifact should be one consolidated, reviewable transaction runner with a dry-run plan, explicit operator confirmation before any mutation, preservation of old App for rollback, no PostgreSQL/network/volume recreation, health gates, and a tested rollback path. Do not execute mutations until that single script has been statically reviewed and its exact operations and recovery conditions are presented to the operator.\n
