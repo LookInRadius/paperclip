@@ -69,4 +69,4 @@ After the App is recreated with the exact profile and health is confirmed, run o
 - the task completes and its result is persisted in Paperclip.
 
 Only then mark the Codex sandbox integration as working.
-\n- `Get-A19G533RuntimeFieldAudit.ps1` — focused read-only audit of `Hostname`, `Runtime`, `Tty`, and `ConsoleSize`, the only unresolved create-API compatibility fields from G5.32. Prints only these non-secret values; no Docker calls or mutations. Awaiting operator run.\n
+\n- `Get-A19G533RuntimeFieldAudit.ps1` — focused read-only audit of `Hostname`, `Runtime`, `Tty`, and `ConsoleSize`. Initial operator run showed `Hostname=3a1bbe03ec63`, `Runtime=runc`, `Tty=False`, `ConsoleSize=58x171`. The initial compatibility assertion was incorrect: console size is inactive when TTY is disabled; hostname matching the container's short ID is Docker's generated default, not a stable application hostname; `runc` is the default runtime. Corrected script now reports these semantics rather than treating the inactive console size as a blocker. Commit `3496ab51dc784b2079f92e4a25b04632be5ca40a`.\n
