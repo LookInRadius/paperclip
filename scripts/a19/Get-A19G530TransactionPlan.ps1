@@ -24,21 +24,21 @@ try {
     [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
 }
 
-$parsed = ConvertFrom-Json -InputObject $plain
-# Windows PowerShell 5.1 may preserve the top-level JSON array as one pipeline object.
-# Normalize both shapes without enumerating nested container objects accidentally.
-if ($parsed -is [array]) {
-    $records = @($parsed)
-} elseif ($parsed -is [System.Collections.IList] -and $parsed -isnot [string]) {
-    $records = @($parsed)
-} else {
-    $records = @($parsed)
-}
-if ($records.Count -eq 1 -and $records[0] -is [array]) {
-    $records = @($records[0])
+# Parse through the pipeline, matching the operator's known-good manual DPAPI
+# inspection in Windows PowerShell 5.1. Preserve and report shape without secrets.
+$records = @($plain | ConvertFrom-Json)
+if ($records.Count -eq 1) {
+    $root = $records[0]
+    $propertyNames = @($root.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($propertyNames -contains 'Name' -and $propertyNames -contains 'Id') {
+        # The DPAPI payload may have been serialized as a single inspect object.
+        # Do not silently accept it: emit safe shape diagnostics for correction.
+        throw ("DPAPI_ROOT_IS_SINGLE_CONTAINER; ROOT_TYPE={0}; PROPERTIES={1}" -f $root.GetType().FullName, ($propertyNames -join ','))
+    }
+    throw ("DPAPI_ROOT_SHAPE_UNEXPECTED; ROOT_TYPE={0}; PROPERTIES={1}" -f $root.GetType().FullName, ($propertyNames -join ','))
 }
 if ($records.Count -ne 3) {
-    throw "EXPECTED_THREE_RECORDS_GOT_$($records.Count); ROOT_TYPE=$($parsed.GetType().FullName)"
+    throw "EXPECTED_THREE_RECORDS_GOT_$($records.Count); ROOT_JSON_START=$($plain.Substring(0,[Math]::Min(2,$plain.Length)))"
 }
 
 $app = @($records | Where-Object { $_.Name -eq '/paperclip-a19-test-app' })[0]
