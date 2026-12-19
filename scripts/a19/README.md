@@ -33,7 +33,7 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - G5.28 image comparison passed: App image ID, Entrypoint, and Cmd match the running container exactly. App binds `127.0.0.1:13100:3100`, uses `paperclip-a19-test-net`, and mounts `paperclip-a19-test-home` at `/paperclip`.
 - G5.29 host-config audit passed. App uses private IPC and private cgroup namespace, 64 MiB shm, default seccomp currently (no SecurityOpt), no added/dropped capabilities, and no restart policy. Sidecar uses `no-new-privileges`, drops ALL capabilities, is non-privileged, and shares App network namespace. Preserve these exact restrictions when recreating Sidecar.
 - The original G5.13 `unshare` and `clone` masked-argument rules were recovered from PowerShell history on 2026-12-19.
-- G5.21 also added allow rules for `mount`, `umount2`, and `pivot_root`. The reconstructed profile produced the exact audited SHA256 `F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FCF`; operator reported `PASS_A19_G521_PROFILE_RECONSTRUCTION` on 2026-12-19. This confirms exact profile identity, not yet successful use by the live Paperclip app.
+- G5.21 also added allow rules for `mount`, `umount2`, and `pivot_root`. The reconstructed profile produced the exact audited SHA256 `F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FCF`; operator reported `PASS_A19_G521_PROFILE_RECONSTRUCTION`. G5.38 subsequently proved Docker accepts the inline profile and activates seccomp mode 2 in a disposable process. This does not yet prove the live Paperclip App or full Codex task path.
 
 ## Operational rules
 
@@ -170,3 +170,18 @@ G5.38 third Execute diagnosis: adding `no-new-privileges=true` as a second Secur
 ## G5.38 final operator acceptance
 
 Operator reported `PASS_A19_G538_SECCOMP_PROBE`. The disposable container was created and started; Inspect verified the pinned image, exact single-entry seccomp SecurityOpt, no network and no mounts. The Node process exited 0, which the probe code permits only when `/proc/self/status` reports `Seccomp: 2`. The temporary container was removed, and the original App, Sidecar and PostgreSQL pinned IDs/running states were rechecked unchanged. Persistent volumes were out of scope and untouched. This closes the isolated seccomp-delivery/runtime proof. It does not yet prove the full Paperclip Codex task path. Next deliverable: one consolidated transaction runner implementing the already-approved G5.34 design; do not add more serial diagnostic epochs.
+
+
+## G5.38 final acceptance (2026-12-19)
+
+Operator reported `PASS_A19_G538_SECCOMP_PROBE`. The disposable container was created and started; Inspect verified the pinned image, exact single-entry seccomp SecurityOpt, no network and no mounts. The Node process exited zero only when `/proc/self/status` reported `Seccomp: 2`. The probe was removed and the original App, Sidecar and PostgreSQL identities/running states were rechecked unchanged. The probe intentionally tests seccomp only; it does not test `no-new-privileges`. The existing Sidecar's `no-new-privileges` and `CapDrop=ALL` remain mandatory restore settings.
+
+## G5.39 — consolidated App/Sidecar transaction
+
+Status: implementation not yet executed; no existing container has been modified.
+
+The next artifact is one PowerShell 5.1 transaction runner with Plan-only as the default. It must prepare App and Sidecar payloads in memory from the DPAPI snapshot and live inspect records, compare all restore-critical data, and reject unknown non-default fields. The App gets exactly one custom SecurityOpt entry (`seccomp=<compact JSON>`). Do not combine `no-new-privileges` into the App's seccomp option: G5.38 showed Docker's decoder rejects that combined form. Preserve the Sidecar's existing `no-new-privileges` as its own original setting.
+
+Execution must require both an explicit switch and a distinct transaction approval token. It must revalidate all three pinned container IDs immediately before mutation; stop Sidecar then App; retain both old containers under rollback names; create/start/health-check the replacement App; create the replacement Sidecar attached to `container:<new-app-id>`; copy the SHA256-pinned source; start it and run the existing functional smoke test. PostgreSQL, the existing internal network, and both persistent volumes are immutable throughout.
+
+Rollback must be state-aware and idempotent: remove only replacement containers whose ownership labels and full IDs prove they belong to this transaction; restore old App name and start state; recreate or restore Sidecar against the original App network namespace; then verify the original App/Sidecar/PostgreSQL IDs and health. Never delete the old rollback containers as part of this transaction. Keep execution disabled until the complete runner, its payload allowlists, and every failure boundary receive static review. The real Codex task acceptance remains a separate final gate after App/Sidecar recovery succeeds.
