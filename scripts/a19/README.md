@@ -45,6 +45,7 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 
 - `Test-A19CodexSandbox.ps1` — isolated Bubblewrap/seccomp prerequisite smoke test.
 - `Test-A19ResponsesSidecar.ps1` — functional GET /v1/models and POST /v1/responses fixture smoke test; PASS reported on 2026-12-19.
+- `Get-A19CodexContainerPreflight.ps1` — read-only, sanitized inventory of the app container and search for the previously audited seccomp profile hash; not yet operator-verified.
 
 ## Next acceptance gate
 
