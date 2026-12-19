@@ -58,6 +58,10 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - `Get-A19G531AppRestoreAudit.ps1` — read-only audit of the full App restore configuration stored in the DPAPI bundle. Prints counts and SHA256 fingerprints, never environment values or secrets; no Docker calls or mutations. Operator reported `PASS_A19_G531_RESTORE_AUDIT` with all 18 checks passing on 2026-12-19. Environment count 24; labels count 0; configuration fingerprints recorded in the operator output.
 - `Get-A19G532CreateCompatibility.ps1` — read-only inventory of non-default App Config and HostConfig fields that a replacement-container transaction must preserve. Operator reported `PASS_A19_G532_CREATE_COMPATIBILITY_INVENTORY` on 2026-12-19. Non-default fields include App Config `Hostname, ExposedPorts, Env, Cmd, Image, WorkingDir, Entrypoint`; HostConfig `Binds, LogConfig, NetworkMode, PortBindings, RestartPolicy, ConsoleSize, CgroupnsMode, IpcMode, ShmSize, Runtime`. `ConsoleSize` is inactive because TTY is false; env count 24, labels 0, mounts 1.
 
+## G5.34 transaction design
+
+- `A19_G534_TRANSACTION_DESIGN.md` — consolidated transaction design. It records why Docker CLI `--entrypoint` is insufficient for preserving the audited multi-element Entrypoint and specifies the Docker Engine API approach, rollback order, immutable resources, and final acceptance gate. Design only; no Docker mutations.
+
 ## Next acceptance gate
 
 The G5.30–G5.33 gates are operator-confirmed. G5.33 reported `Hostname=3a1bbe03ec63` (Docker-generated short-ID default), `Runtime=runc` (default), `TTY=False`, and `ConsoleSize=58x171` (inactive because TTY is disabled); all five corrected checks passed. G5.33 script commit: `3496ab51dc784b2079f92e4a25b04632be5ca40a`.
