@@ -29,6 +29,8 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
   `ECEC31CBB1A2E9D02F97CDC056545832189E599BB92A1FD3726D064AFA059074`.
 - Sidecar functional smoke test passed on 2026-12-19: `GET /v1/models` returned `gpt-5.6-sol`; `POST /v1/responses` returned the expected fixture response. Result: `PASS_A19_SIDECAR_FUNCTIONAL`.
 - Sidecar currently shares the Paperclip app network namespace. Replacing the app changes its container ID and requires planned Sidecar reattachment.
+- The original G5.13 `unshare` and `clone` masked-argument rules were recovered from PowerShell history on 2026-12-19.
+- G5.21 also added allow rules for `mount`, `umount2`, and `pivot_root`. The expected audited profile SHA256 is `F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FCF`; exact hash reproduction is pending operator confirmation.
 
 ## Operational rules
 
@@ -46,11 +48,13 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - `Test-A19CodexSandbox.ps1` — isolated Bubblewrap/seccomp prerequisite smoke test.
 - `Test-A19ResponsesSidecar.ps1` — functional GET /v1/models and POST /v1/responses fixture smoke test; PASS reported on 2026-12-19.
 - `Get-A19CodexContainerPreflight.ps1` — read-only, sanitized inventory of the app container and search for the previously audited seccomp profile hash; PASS reported on 2026-12-19, profile file not found.
-- G5.21 seccomp profile reconstruction is not yet automated: the audited profile hash is known (`F0F97530...169FCF`), but its exact source artifact must be recovered before generating or applying it.
+- `Restore-A19CodexSeccompProfile.ps1` — reconstructs the G5.21 profile from the pinned Moby default profile and recovered rules; writes only to TEMP, changes no Docker resources; committed but **unverified** pending exact SHA256 match.
 
 ## Next acceptance gate
 
-Run one real Paperclip task through the Codex provider and verify:
+First run `Restore-A19CodexSeccompProfile.ps1` and require exact SHA256 match with the audited value. Do not apply a profile or recreate the app if the hash differs.
+
+After profile identity is confirmed, run one real Paperclip task through the Codex provider and verify:
 - session creation succeeds;
 - `AGENTS.md` is read;
 - a harmless test file is written in the task workspace;
