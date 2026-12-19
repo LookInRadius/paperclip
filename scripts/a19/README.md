@@ -60,7 +60,7 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 
 ## G5.34 transaction design
 
-- `A19-DockerEngine.ps1` — low-level Docker Desktop named-pipe HTTP transport for Windows PowerShell 5.1. Defines request/response functions, bounded response reads, JSON conversion, and `/​_ping` API-version negotiation. Importing it performs no requests or mutations. Static review only; not yet operator-tested, and not a transaction runner.
+- `A19-DockerEngine.ps1` — low-level Docker Desktop named-pipe HTTP transport for Windows PowerShell 5.1. Defines request/response functions, bounded response size, JSON conversion, and `/​_ping` API-version negotiation. NamedPipeClientStream on .NET Framework does not support synchronous ReadTimeout/WriteTimeout; only pipe connection timeout is enforced. Use only bounded, known endpoints until asynchronous response timeout support is added. Importing it performs no requests or mutations. Static review only; not yet operator-tested, and not a transaction runner.
 
 - `A19_G534_TRANSACTION_DESIGN.md` — consolidated transaction design. It records why Docker CLI `--entrypoint` is insufficient for preserving the audited multi-element Entrypoint and specifies the Docker Engine API approach, rollback order, immutable resources, and final acceptance gate. Design only; no Docker mutations.
 
@@ -90,4 +90,4 @@ Operator-confirmed gates:
 - G5.33: all 5 runtime-field checks PASS; `TTY=False`, so `ConsoleSize=58x171` is inactive; `Hostname` is Docker-generated short container ID; runtime `runc` is default.
 
 Decision: stop creating serial diagnostic epochs. The next engineering artifact should be one consolidated, reviewable transaction runner with a dry-run plan, explicit operator confirmation before any mutation, preservation of old App for rollback, no PostgreSQL/network/volume recreation, health gates, and a tested rollback path. Do not execute mutations until that single script has been statically reviewed and its exact operations and recovery conditions are presented to the operator.\n
-- `Test-A19DockerEngineTransport.ps1` — G5.35 read-only transport smoke test. Sends only `GET /_ping` and `GET /version`; does not list or inspect containers and performs no mutations. Awaiting operator run.
+- `Test-A19DockerEngineTransport.ps1` — G5.35 read-only transport smoke test. Sends only `GET /_ping` and `GET /version`; does not list or inspect containers and performs no mutations. First run exposed unsupported synchronous pipe timeout setters; removed those setters in commit `6480401072ba53223dec7a336991d1de8780fd81`. Retest pending. Connection timeout is enforced; response-read timeout is not yet implemented.
