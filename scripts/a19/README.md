@@ -31,6 +31,7 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - Sidecar currently shares the Paperclip app network namespace. Replacing the app changes its container ID and requires planned Sidecar reattachment.
 - G5.27 read-only readiness capture passed. The DPAPI bundle was successfully decrypted by the operator; it contains the full App, Sidecar, and PostgreSQL inspect records.
 - G5.28 image comparison passed: App image ID, Entrypoint, and Cmd match the running container exactly. App binds `127.0.0.1:13100:3100`, uses `paperclip-a19-test-net`, and mounts `paperclip-a19-test-home` at `/paperclip`.
+- G5.29 host-config audit passed. App uses private IPC and private cgroup namespace, 64 MiB shm, default seccomp currently (no SecurityOpt), no added/dropped capabilities, and no restart policy. Sidecar uses `no-new-privileges`, drops ALL capabilities, is non-privileged, and shares App network namespace. Preserve these exact restrictions when recreating Sidecar.
 - The original G5.13 `unshare` and `clone` masked-argument rules were recovered from PowerShell history on 2026-12-19.
 - G5.21 also added allow rules for `mount`, `umount2`, and `pivot_root`. The reconstructed profile produced the exact audited SHA256 `F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FCF`; operator reported `PASS_A19_G521_PROFILE_RECONSTRUCTION` on 2026-12-19. This confirms exact profile identity, not yet successful use by the live Paperclip app.
 
@@ -56,7 +57,7 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 
 ## Next acceptance gate
 
-The exact G5.21 profile identity, DPAPI configuration backup, Sidecar source identity, and App image defaults are confirmed. The next operation is a single guarded App replacement with the exact profile. Keep the old App container as a stopped rollback target; recreate Sidecar in the new App network namespace from the hash-verified source. Do not remove or recreate PostgreSQL, the Docker network, or either persistent volume. Before executing, review the complete transaction script and ensure it has a dry-run/preflight mode plus rollback on failed health checks.
+The exact G5.21 profile identity, DPAPI configuration backup, Sidecar source identity, App image defaults, and G5.29 host-config audit are confirmed. Before any replacement, prepare and review a complete transaction script with a dry-run mode, exact reconstruction of App environment/config from the DPAPI bundle, preservation of Sidecar `no-new-privileges` and `CapDrop=ALL`, old App retained as rollback target, and rollback on failed health checks. Do not remove or recreate PostgreSQL, the Docker network, or either persistent volume.
 
 After the App is recreated with the exact profile and health is confirmed, run one real Paperclip task through the Codex provider and verify:
 - session creation succeeds;
