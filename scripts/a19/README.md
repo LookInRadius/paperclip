@@ -29,6 +29,8 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
   `ECEC31CBB1A2E9D02F97CDC056545832189E599BB92A1FD3726D064AFA059074`.
 - Sidecar functional smoke test passed on 2026-12-19: `GET /v1/models` returned `gpt-5.6-sol`; `POST /v1/responses` returned the expected fixture response. Result: `PASS_A19_SIDECAR_FUNCTIONAL`.
 - Sidecar currently shares the Paperclip app network namespace. Replacing the app changes its container ID and requires planned Sidecar reattachment.
+- G5.27 read-only readiness capture passed. The DPAPI bundle was successfully decrypted by the operator; it contains the full App, Sidecar, and PostgreSQL inspect records.
+- G5.28 image comparison passed: App image ID, Entrypoint, and Cmd match the running container exactly. App binds `127.0.0.1:13100:3100`, uses `paperclip-a19-test-net`, and mounts `paperclip-a19-test-home` at `/paperclip`.
 - The original G5.13 `unshare` and `clone` masked-argument rules were recovered from PowerShell history on 2026-12-19.
 - G5.21 also added allow rules for `mount`, `umount2`, and `pivot_root`. The reconstructed profile produced the exact audited SHA256 `F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FCF`; operator reported `PASS_A19_G521_PROFILE_RECONSTRUCTION` on 2026-12-19. This confirms exact profile identity, not yet successful use by the live Paperclip app.
 
@@ -50,13 +52,13 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - `Get-A19CodexContainerPreflight.ps1` — read-only, sanitized inventory of the app container and search for the previously audited seccomp profile hash; PASS reported on 2026-12-19, profile file not found.
 - `Restore-A19CodexSeccompProfile.ps1` — reconstructs the G5.21 profile from the pinned Moby default profile and recovered rules; writes only to TEMP, changes no Docker resources; operator reported exact SHA256 match on 2026-12-19.
 - `Get-A19G527ChangeReadiness.ps1` — read-only capture of app, Responses Sidecar, and PostgreSQL Docker inspect records; stores full inspect data encrypted with Windows DPAPI for the current user and writes a sanitized summary. PASS reported on 2026-12-19.
-- `Get-A19G527RecreatePlan.ps1` — read-only analysis of the DPAPI bundle, showing the full set of recreate-relevant Docker settings while suppressing environment-variable values. Committed; awaiting operator run.
+- `Get-A19G527RecreatePlan.ps1` — read-only analysis of the DPAPI bundle, showing recreate-relevant Docker settings while suppressing environment-variable values. Committed; operator independently inspected the relevant decrypted settings.
 
 ## Next acceptance gate
 
-The exact G5.21 profile identity is confirmed. Before changing the app container, perform one bounded change-readiness check: capture the app's complete recreate configuration and rollback plan, and account for the Responses Sidecar that shares the app network namespace. Do not touch PostgreSQL or either persistent volume.
+The exact G5.21 profile identity, DPAPI configuration backup, Sidecar source identity, and App image defaults are confirmed. The next operation is a single guarded App replacement with the exact profile. Keep the old App container as a stopped rollback target; recreate Sidecar in the new App network namespace from the hash-verified source. Do not remove or recreate PostgreSQL, the Docker network, or either persistent volume. Before executing, review the complete transaction script and ensure it has a dry-run/preflight mode plus rollback on failed health checks.
 
-After the app is recreated with the exact profile and health is confirmed, run one real Paperclip task through the Codex provider and verify:
+After the App is recreated with the exact profile and health is confirmed, run one real Paperclip task through the Codex provider and verify:
 - session creation succeeds;
 - `AGENTS.md` is read;
 - a harmless test file is written in the task workspace;
