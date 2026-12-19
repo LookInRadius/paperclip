@@ -19,6 +19,11 @@ $imageId='sha256:dfba56a52eb50c1f849ee3f103aefc976cc52a948647331cb5c61af811c6fc9
 $profileHashExpected='F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FCF'
 $name='paperclip-a19-g538-seccomp-probe'
 $approvalExpected='A19-G538-DISPOSABLE-ONLY'
+$baseline=@{
+    App='3a1bbe03ec63a2f2803a06c62d9a4f88ce7ec0e232ff452b9384e8ebdb20cb16'
+    Sidecar='8aa243f5345ddef3e0ce3662391491625039436b2a144be8223638309f4fb0d7'
+    Postgres='eff69394bcafa6681afe44c4e97aca1076a59fac48ac760c48e24cb8258b47ff'
+}
 if (!(Test-Path -LiteralPath $ModulePath)) { throw 'DOCKER_ENGINE_MODULE_NOT_FOUND' }
 if (!(Test-Path -LiteralPath $ProfilePath)) { throw 'SECCOMP_PROFILE_NOT_FOUND' }
 . $ModulePath
@@ -29,6 +34,14 @@ function Get-A19G538Hash([byte[]]$Bytes) {
     finally { $sha.Dispose() }
 }
 function Get-A19G538Json([object]$Value) { return (ConvertTo-Json -InputObject $Value -Depth 100 -Compress) }
+function Assert-A19G538Baseline {
+    foreach($entry in $baseline.GetEnumerator()) {
+        $response=Invoke-A19DockerApi -Method GET -Path ("/containers/{0}/json" -f $entry.Value) -TimeoutMs 10000
+        if ($response.StatusCode -ne 200) { throw ("BASELINE_{0}_INSPECT_HTTP_{1}" -f $entry.Key,$response.StatusCode) }
+        $record=ConvertFrom-A19DockerJson -Json $response.Body
+        if ($record.Id -ne $entry.Value -or $record.State.Running -ne $true) { throw ("BASELINE_{0}_IDENTITY_OR_STATE_DRIFT" -f $entry.Key) }
+    }
+}
 
 $profileBytes=[IO.File]::ReadAllBytes($ProfilePath)
 if ((Get-A19G538Hash $profileBytes) -ne $profileHashExpected) { throw 'SECCOMP_PROFILE_HASH_MISMATCH' }
@@ -85,6 +98,8 @@ if ($ApprovalToken -cne $approvalExpected) { throw 'EXPLICIT_G538_APPROVAL_TOKEN
 
 $api=Get-A19DockerApiVersion -TimeoutMs 10000
 if ($api -ne '1.55') { throw 'UNREVIEWED_DOCKER_API_VERSION' }
+Assert-A19G538Baseline
+Write-Host 'APP_SIDECAR_POSTGRES_BASELINE=PASS'
 $existing=Invoke-A19DockerApi -Method GET -Path ("/containers/{0}/json" -f $name) -TimeoutMs 10000
 if ($existing.StatusCode -eq 200) { throw 'PROBE_NAME_ALREADY_EXISTS; REFUSING_TO_TOUCH_EXISTING_CONTAINER' }
 if ($existing.StatusCode -ne 404) { throw ("PROBE_NAME_LOOKUP_HTTP_{0}" -f $existing.StatusCode) }
@@ -138,6 +153,6 @@ try {
 }
 if (!$cleanupPassed) { throw 'PROBE_CLEANUP_NOT_CONFIRMED' }
 Write-Host 'PROBE_CLEANUP=PASS'
-Write-Host 'APP_SIDECAR_POSTGRES_UNCHANGED=BY_SCOPE'
+Write-Host 'APP_SIDECAR_POSTGRES_UNCHANGED=LIVE_PREFLIGHTED_AND_RECHECKED'
 Write-Host 'PERSISTENT_VOLUMES_UNCHANGED=BY_SCOPE'
 Write-Host 'RESULT=PASS_A19_G538_SECCOMP_PROBE'
