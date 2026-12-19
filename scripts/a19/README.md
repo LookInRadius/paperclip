@@ -132,9 +132,9 @@ A final static-review hardening was added after acceptance: the builder now also
 - Docker Engine helper limitation remains: connection timeout is enforced; synchronous response-read timeout is not implemented. The probe uses only bounded known endpoints and a 30-second process poll.
 - G5.38 script commits: `c1cdf72` initial, `ae3d761` bounded poll/resource limits, `a2cb625` live baseline guards, `5f84fb9` post-cleanup baseline recheck. Design commit: `e4c3742`. Static review complete; operator Plan run and explicit execution approval pending.
 
-## G5.37 payload guard follow-up
+## G5.37 final payload guard
 
-- Operator accepted the original G5.37 payload plan. A later static hardening adds validation of unknown non-default Config fields and omits the generated Hostname only when it equals the old container's short ID. That final hardening has not yet been operator-run. Rerun `Invoke-A19G537PayloadPlan.ps1` from commit `0a96f58` or later before treating the payload as frozen.
+The final Config/Hostname guard was operator-run and accepted in the final G5.37 rerun recorded above. The App payload is frozen at the accepted fingerprints; subsequent transaction preparation must still revalidate live state immediately before mutation.
 
 G5.38 static review correction: the Node probe's `/proc/self/status` parser now uses the correct JavaScript whitespace/digit regex. Commit `8c93761`. Operator Plan run pending; no Docker mutations have been performed by this work.
 
