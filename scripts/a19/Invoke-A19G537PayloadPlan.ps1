@@ -82,7 +82,9 @@ if (@($hostConfig.Binds).Count -ne 1 -or $hostConfig.Binds[0] -notmatch 'papercl
 if ($hostConfig.PortBindings.'3100/tcp'[0].HostIp -ne '127.0.0.1' -or $hostConfig.PortBindings.'3100/tcp'[0].HostPort -ne '13100') { throw 'APP_PORT_BINDING_UNEXPECTED' }
 
 $known=@{}; foreach($n in $hostFields + @('SecurityOpt')) { $known[$n]=$true }
-$unknown=@($snapApp.HostConfig.PSObject.Properties | Where-Object { !$known.ContainsKey($_.Name) -and $null -ne $_.Value -and (Get-A19Json $_.Value) -notin @('null','false','0','[]','{}','""') } | ForEach-Object { $_.Name })
+$unknown=@($snapApp.HostConfig.PSObject.Properties | Where-Object { !$known.ContainsKey($_.Name) -and !($_.Name -eq 'ConsoleSize' -and $snapApp.Config.Tty -eq $false) -and $null -ne $_.Value -and (Get-A19Json $_.Value) -notin @('null','false','0','[]','{}','""') } | ForEach-Object { $_.Name })
+if ($snapApp.Config.Tty -ne $true -and $snapApp.HostConfig.PSObject.Properties['ConsoleSize']) { Write-Host 'INACTIVE_CONSOLE_SIZE_OMITTED=PASS' }
+if ($snapApp.Config.Tty -eq $true -and $snapApp.HostConfig.PSObject.Properties['ConsoleSize']) { throw 'TTY_ENABLED_CONSOLE_SIZE_REQUIRES_EXPLICIT_REVIEW' }
 if ($unknown.Count -gt 0) { Write-Host ('UNREVIEWED_HOSTCONFIG_FIELDS=' + ($unknown -join ',')); throw 'APP_HOSTCONFIG_HAS_UNREVIEWED_NONDEFAULT_FIELDS' }
 
 $create=[ordered]@{ Image=$imageId; name='paperclip-a19-test-app-g537-candidate'; HostConfig=$hostConfig; NetworkingConfig=@{ EndpointsConfig=@{ 'paperclip-a19-test-net'=@{} } } }
