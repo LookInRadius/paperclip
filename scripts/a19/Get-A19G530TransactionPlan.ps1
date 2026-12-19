@@ -24,8 +24,22 @@ try {
     [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
 }
 
-$records = @($plain | ConvertFrom-Json)
-if ($records.Count -ne 3) { throw "EXPECTED_THREE_RECORDS_GOT_$($records.Count)" }
+$parsed = ConvertFrom-Json -InputObject $plain
+# Windows PowerShell 5.1 may preserve the top-level JSON array as one pipeline object.
+# Normalize both shapes without enumerating nested container objects accidentally.
+if ($parsed -is [array]) {
+    $records = @($parsed)
+} elseif ($parsed -is [System.Collections.IList] -and $parsed -isnot [string]) {
+    $records = @($parsed)
+} else {
+    $records = @($parsed)
+}
+if ($records.Count -eq 1 -and $records[0] -is [array]) {
+    $records = @($records[0])
+}
+if ($records.Count -ne 3) {
+    throw "EXPECTED_THREE_RECORDS_GOT_$($records.Count); ROOT_TYPE=$($parsed.GetType().FullName)"
+}
 
 $app = @($records | Where-Object { $_.Name -eq '/paperclip-a19-test-app' })[0]
 $side = @($records | Where-Object { $_.Name -eq '/paperclip-a19-test-responses' })[0]
