@@ -40,6 +40,8 @@ $expectedSidecarHash = 'ECEC31CBB1A2E9D02F97CDC056545832189E599BB92A1FD3726D064A
 
 $profilePath = Join-Path $env:TEMP 'a19-g513\seccomp.json'
 $sidecarPath = Join-Path $env:USERPROFILE 'Downloads\a19-g523\a19-responses.mjs'
+$appHomeMountCount = @($app.Mounts | Where-Object { $_.Name -eq 'paperclip-a19-test-home' -and $_.Destination -eq '/paperclip' -and $_.RW }).Count
+$pgDataMountCount = @($pg.Mounts | Where-Object { $_.Name -eq 'paperclip-a19-test-pgdata' -and $_.Destination -eq '/var/lib/postgresql/data' -and $_.RW }).Count
 
 $checks = [ordered]@{
     AppId = ($app.Id -eq $expectedAppId)
@@ -51,8 +53,8 @@ $checks = [ordered]@{
     AppImage = ($app.Config.Image -eq 'paperclip:a19-test-b46478882-wiki')
     AppNetwork = ($app.HostConfig.NetworkMode -eq 'paperclip-a19-test-net')
     AppPort = ($app.HostConfig.PortBindings.'3100/tcp'[0].HostIp -eq '127.0.0.1' -and $app.HostConfig.PortBindings.'3100/tcp'[0].HostPort -eq '13100')
-    AppHomeVolume = (@($app.Mounts | Where-Object { $_.Name -eq 'paperclip-a19-test-home' -and $_.Destination -eq '/paperclip' -and $_.RW }) .Count -eq 1)
-    PgVolume = (@($pg.Mounts | Where-Object { $_.Name -eq 'paperclip-a19-test-pgdata' -and $_.Destination -eq '/var/lib/postgresql/data' -and $_.RW }) .Count -eq 1)
+    AppHomeVolume = ($appHomeMountCount -eq 1)
+    PgVolume = ($pgDataMountCount -eq 1)
     SidecarCapDropAll = (@($side.HostConfig.CapDrop) -contains 'ALL')
     SidecarNoNewPrivileges = (@($side.HostConfig.SecurityOpt) -contains 'no-new-privileges')
     SidecarNetworkNamespace = ($side.HostConfig.NetworkMode -eq "container:$expectedAppId")
