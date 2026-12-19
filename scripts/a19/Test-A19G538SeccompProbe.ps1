@@ -54,6 +54,8 @@ $hostConfig=[ordered]@{
     SecurityOpt=$securityOpt
     ReadonlyRootfs=$true
     Privileged=$false
+    Memory=268435456
+    PidsLimit=64
     AutoRemove=$false
 }
 $body=[ordered]@{ Image=$imageId; HostConfig=$hostConfig }
@@ -99,10 +101,14 @@ try {
     $startResponse=Invoke-A19DockerApi -Method POST -Path ("/containers/{0}/start" -f $createdId) -TimeoutMs 15000
     if ($startResponse.StatusCode -notin @(204,304)) { throw ("PROBE_START_HTTP_{0}" -f $startResponse.StatusCode) }
     Write-Host 'PROBE_START=PASS'
-    $waitResponse=Invoke-A19DockerApi -Method POST -Path ("/containers/{0}/wait?condition=not-running&timeout=30" -f $createdId) -TimeoutMs 35000
-    if ($waitResponse.StatusCode -ne 200) { throw ("PROBE_WAIT_HTTP_{0}" -f $waitResponse.StatusCode) }
-    $wait=ConvertFrom-A19DockerJson -Json $waitResponse.Body
-    $inspectResponse=Invoke-A19DockerApi -Method GET -Path ("/containers/{0}/json" -f $createdId) -TimeoutMs 10000
+    $deadline=[DateTime]::UtcNow.AddSeconds(30)
+    do {
+        Start-Sleep -Seconds 1
+        $inspectResponse=Invoke-A19DockerApi -Method GET -Path ("/containers/{0}/json" -f $createdId) -TimeoutMs 10000
+        if ($inspectResponse.StatusCode -ne 200) { throw 'PROBE_INSPECT_FAILED_DURING_POLL' }
+        $inspect=ConvertFrom-A19DockerJson -Json $inspectResponse.Body
+    } while ($inspect.State.Running -and [DateTime]::UtcNow -lt $deadline)
+    if ($inspect.State.Running) { throw 'PROBE_EXECUTION_TIMEOUT' }
     if ($inspectResponse.StatusCode -ne 200) { throw 'PROBE_INSPECT_FAILED' }
     $inspect=ConvertFrom-A19DockerJson -Json $inspectResponse.Body
     if ($inspect.Config.Labels.'com.lookinradius.a19.probe' -ne 'g538') { throw 'PROBE_OWNERSHIP_LABEL_MISMATCH' }
@@ -110,7 +116,7 @@ try {
     if ($inspect.HostConfig.NetworkMode -ne 'none') { throw 'PROBE_NETWORK_NOT_NONE' }
     if (@($inspect.Mounts).Count -ne 0) { throw 'PROBE_HAS_MOUNTS' }
     if ((Get-A19G538Hash ([Text.Encoding]::UTF8.GetBytes((Get-A19G538Json $inspect.HostConfig.SecurityOpt)))) -ne $securityOptHash) { throw 'PROBE_SECURITYOPT_MISMATCH' }
-    if ([int]$wait.StatusCode -ne 0 -or [int]$inspect.State.ExitCode -ne 0) { throw ("SECCOMP_PROBE_PROCESS_FAILED; EXIT={0}" -f $inspect.State.ExitCode) }
+    if ([int]$inspect.State.ExitCode -ne 0) { throw ("SECCOMP_PROBE_PROCESS_FAILED; EXIT={0}" -f $inspect.State.ExitCode) }
     Write-Host 'INSPECT_IMAGE=PASS'
     Write-Host 'INSPECT_SECURITYOPT_EXACT=PASS'
     Write-Host 'INSPECT_NETWORK_NONE=PASS'
