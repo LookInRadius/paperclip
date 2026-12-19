@@ -4,11 +4,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   agentWakeupRequests,
+  authUsers,
+  budgetPolicies,
   companies,
   companyMemberships,
+  costEvents,
   createDb,
   heartbeatRuns,
   issueComments,
+  issueRelations,
   issues,
   plugins,
 } from "@paperclipai/db";
@@ -17,6 +21,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { publishLiveEvent } from "../services/live-events.js";
+import { registerServerAdapter, unregisterServerAdapter, type ServerAdapterModule } from "../adapters/index.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -93,6 +98,13 @@ describePostgres("plugin agent session + heartbeat queue + assigned-work-sweep i
       { id: companyId, name: "Wiki Company", issuePrefix: prefix },
       { id: otherCompanyId, name: "Other Company", issuePrefix: `O${otherCompanyId.slice(0, 6).toUpperCase()}` },
     ]);
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Wiki Owner",
+      email: `${userId}@example.test`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
     await db.insert(companyMemberships).values({
       companyId,
       principalType: "user",
@@ -436,8 +448,341 @@ describePostgres("plugin agent session + heartbeat queue + assigned-work-sweep i
         payload: expect.objectContaining({
           finalText: "Canonical published native wiki answer",
           canonicalFinalResponse: true,
+          finalResponseCommentPublished: true,
+          finalResponseCommentId: publishedComment!.id,
         }),
       });
+      // A19-R02: Server already published the single canonical comment; plugin
+      // suppresses its own comment when `finalResponseCommentPublished: true`.
+      const issueCommentRows = await db.select().from(issueComments).where(and(
+        eq(issueComments.companyId, f.companyId),
+        eq(issueComments.issueId, owned.id),
+      ));
+      expect(issueCommentRows).toHaveLength(1);
+    } finally {
+      f.services.dispose();
+    }
+  }, 60_000);
+
+  it("proves DB-atomic admission across real queued->running agent execution, initial prompt delivery, and irrelevant-run/late-repeat rejection (A19-R01)", async () => {
+    const adapterType = `a19_test_runner_${randomUUID().slice(0, 8)}`;
+    const executedContexts: Array<{ runId: string; context: Record<string, unknown> }> = [];
+    const barrierState: { releaseCurrentRun: (() => void) | null; runStartedSignal: (() => void) | null } = {
+      releaseCurrentRun: null,
+      runStartedSignal: null,
+    };
+    const armRunBarrier = () => {
+      let startedResolve!: () => void;
+      const started = new Promise<void>((resolve) => { startedResolve = resolve; });
+      barrierState.runStartedSignal = startedResolve;
+      const gate = new Promise<void>((resolve) => { barrierState.releaseCurrentRun = resolve; });
+      return { started, gate };
+    };
+    let activeGate: Promise<void> = Promise.resolve();
+
+    const controlledAdapter: ServerAdapterModule = {
+      type: adapterType,
+      execute: async (ctx) => {
+        executedContexts.push({ runId: ctx.runId, context: { ...ctx.context } });
+        barrierState.runStartedSignal?.();
+        await activeGate;
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          summary: "Controlled agent completed",
+        };
+      },
+      testEnvironment: async () => ({
+        adapterType,
+        status: "pass",
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      }),
+      models: [{ id: "controlled-model", label: "Controlled Model" }],
+      supportsLocalAgentJwt: false,
+    };
+
+    registerServerAdapter(controlledAdapter);
+    const f = await seedFixture();
+    try {
+      // Configure the agent to use our controlled real in-process adapter.
+      await db.update(agents).set({ adapterType }).where(eq(agents.id, f.agentId));
+
+      // --- Scenario A: sweep queues run first while admission is paused, then sendMessage
+      //     atomically merges its initial prompt before queued -> running executes the agent. ---
+      const issueA = await f.services.issues.create({
+        companyId: f.companyId,
+        title: "Query LLM Wiki: queued->running prompt delivery",
+        status: "todo",
+        assigneeAgentId: f.agentId,
+        surfaceVisibility: "plugin_operation",
+        originKind: `plugin:${PLUGIN_KEY}:operation:query`,
+      });
+      const aged = new Date(Date.now() - 3 * 60_000);
+      await db.update(issues).set({ createdAt: aged, updatedAt: aged }).where(eq(issues.id, issueA.id));
+
+      const sessionA = await f.services.agentSessions.create({
+        agentId: f.agentId,
+        companyId: f.companyId,
+        taskKey: `plugin:${PLUGIN_KEY}:session:query:${issueA.id}`,
+      });
+
+      const sweepCheck = await f.recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId: issueA.id });
+      expect(sweepCheck?.outcome).toBe("repaired");
+
+      // sendMessage coalesces into the queued sweep run and merges paperclipAgentMessage.
+      const sendA = await f.services.agentSessions.sendMessage({
+        sessionId: sessionA.sessionId,
+        companyId: f.companyId,
+        issueId: issueA.id,
+        prompt: "Exact initial wiki prompt A",
+        reason: "LLM Wiki query",
+      });
+
+      // Open admission and let the real heartbeat queue claim queued -> running!
+      const barrierA = armRunBarrier();
+      activeGate = barrierA.gate;
+      resetProcessRunAdmissionForTests();
+      await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await barrierA.started;
+
+      // Verify the running row transitioned to `running` and received the exact initial prompt.
+      const [runningRowA] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, sendA.runId));
+      expect(runningRowA?.status).toBe("running");
+      expect(executedContexts).toHaveLength(1);
+      expect(executedContexts[0]).toMatchObject({
+        runId: sendA.runId,
+        context: expect.objectContaining({
+          issueId: issueA.id,
+          paperclipAgentMessage: expect.objectContaining({
+            text: "Exact initial wiki prompt A",
+            source: "plugin_session",
+            sessionId: sessionA.sessionId,
+          }),
+        }),
+      });
+
+      // While run A is genuinely RUNNING:
+      // 1) A different session MUST be rejected (no attachment to irrelevant run, no deferred wake).
+      const otherSession = await f.services.agentSessions.create({
+        agentId: f.agentId,
+        companyId: f.companyId,
+        taskKey: `plugin:${PLUGIN_KEY}:session:query:other-${issueA.id}`,
+      });
+      await expect(f.services.agentSessions.sendMessage({
+        sessionId: otherSession.sessionId,
+        companyId: f.companyId,
+        issueId: issueA.id,
+        prompt: "Foreign session prompt",
+      })).rejects.toThrow(/already has an active run/i);
+
+      // 2) Same session with a different prompt MUST also be rejected (never overwrite/attach).
+      await expect(f.services.agentSessions.sendMessage({
+        sessionId: sessionA.sessionId,
+        companyId: f.companyId,
+        issueId: issueA.id,
+        prompt: "Different prompt while running",
+      })).rejects.toThrow(/already has an active run/i);
+
+      // 3) Exact duplicate (same session + same prompt) attaches idempotently to run A.
+      const duplicateA = await f.services.agentSessions.sendMessage({
+        sessionId: sessionA.sessionId,
+        companyId: f.companyId,
+        issueId: issueA.id,
+        prompt: "Exact initial wiki prompt A",
+      });
+      expect(duplicateA.runId).toBe(sendA.runId);
+
+      // Zero deferred wakes exist, so finishing run A triggers ZERO late repeat runs.
+      const deferredBeforeFinishA = await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueA.id}`,
+      ));
+      expect(deferredBeforeFinishA).toHaveLength(0);
+
+      barrierState.releaseCurrentRun?.();
+      await vi.waitFor(async () => {
+        const [doneRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, sendA.runId));
+        expect(doneRow?.status).toBe("succeeded");
+      }, { timeout: 5_000 });
+
+      const allRunsA = await db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueA.id}`));
+      expect(allRunsA).toHaveLength(1);
+
+      // --- Scenario B: an assignment run ALREADY transitioned `queued -> running` WITHOUT
+      //     `paperclipAgentMessage`. sendMessage MUST refuse to attach AND create 0 deferred wakes
+      //     (no silent attachment without prompt, no late repeat run after it finishes). ---
+      const issueB = await f.services.issues.create({
+        companyId: f.companyId,
+        title: "Query LLM Wiki: already running without prompt",
+        status: "todo",
+        assigneeAgentId: f.agentId,
+        surfaceVisibility: "plugin_operation",
+        originKind: `plugin:${PLUGIN_KEY}:operation:query`,
+      });
+      await db.update(issues).set({ createdAt: aged, updatedAt: aged }).where(eq(issues.id, issueB.id));
+      const sessionB = await f.services.agentSessions.create({
+        agentId: f.agentId,
+        companyId: f.companyId,
+        taskKey: `plugin:${PLUGIN_KEY}:session:query:${issueB.id}`,
+      });
+
+      const barrierB = armRunBarrier();
+      activeGate = barrierB.gate;
+      const sweepB = await f.recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId: issueB.id });
+      expect(sweepB?.outcome).toBe("repaired");
+      await barrierB.started;
+
+      // Now the assignment run is genuinely `running` without `paperclipAgentMessage`.
+      await expect(f.services.agentSessions.sendMessage({
+        sessionId: sessionB.sessionId,
+        companyId: f.companyId,
+        issueId: issueB.id,
+        prompt: "Must not attach to running assignment run",
+      })).rejects.toThrow(/already has an active run/i);
+
+      const deferredB = await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueB.id}`,
+      ));
+      expect(deferredB).toHaveLength(0);
+
+      barrierState.releaseCurrentRun?.();
+      await vi.waitFor(async () => {
+        const runsB = await db.select().from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueB.id}`));
+        expect(runsB).toHaveLength(1);
+        expect(runsB[0]?.status).toBe("succeeded");
+      }, { timeout: 5_000 });
+
+      // Confirm no late repeat run spawned after the irrelevant run completed.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const runsAfterB = await db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueB.id}`));
+      expect(runsAfterB).toHaveLength(1);
+    } finally {
+      barrierState.releaseCurrentRun?.();
+      f.services.dispose();
+      unregisterServerAdapter(adapterType);
+    }
+  }, 60_000);
+
+  it("enforces blockedBy task dependencies, budget hard-stop limits, and preserves other plugins' recovery dispatch", async () => {
+    const f = await seedFixture();
+    try {
+      const session = await f.services.agentSessions.create({
+        agentId: f.agentId,
+        companyId: f.companyId,
+        taskKey: `plugin:${PLUGIN_KEY}:session:constraints`,
+      });
+
+      // 1. Open `blockedBy` dependency must prevent sendMessage from starting any run.
+      const blockerId = randomUUID();
+      await db.insert(issues).values({
+        id: blockerId,
+        companyId: f.companyId,
+        title: "Open prerequisite blocker",
+        status: "in_progress",
+        issueNumber: 701,
+        identifier: `BLK-${blockerId.slice(0, 6)}`,
+      });
+      const dependentIssue = await f.services.issues.create({
+        companyId: f.companyId,
+        title: "Query LLM Wiki: blocked by dependency",
+        status: "todo",
+        assigneeAgentId: f.agentId,
+        surfaceVisibility: "plugin_operation",
+        originKind: `plugin:${PLUGIN_KEY}:operation:query`,
+      });
+      await db.insert(issueRelations).values({
+        companyId: f.companyId,
+        issueId: blockerId,
+        relatedIssueId: dependentIssue.id,
+        type: "blocks",
+      });
+
+      await expect(f.services.agentSessions.sendMessage({
+        sessionId: session.sessionId,
+        companyId: f.companyId,
+        issueId: dependentIssue.id,
+        prompt: "Blocked by dependency",
+      })).rejects.toThrow(/skipped by heartbeat policy/i);
+
+      const blockedRuns = await db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${dependentIssue.id}`));
+      expect(blockedRuns).toHaveLength(0);
+
+      // 2. Budget hard-stop must block sendMessage from starting any run.
+      const budgetIssue = await f.services.issues.create({
+        companyId: f.companyId,
+        title: "Query LLM Wiki: budget hard-stop",
+        status: "todo",
+        assigneeAgentId: f.agentId,
+        surfaceVisibility: "plugin_operation",
+        originKind: `plugin:${PLUGIN_KEY}:operation:query`,
+      });
+      await db.insert(budgetPolicies).values({
+        companyId: f.companyId,
+        scopeType: "company",
+        scopeId: f.companyId,
+        metric: "billed_cents",
+        windowKind: "calendar_month_utc",
+        amount: 100,
+        hardStopEnabled: true,
+        notifyEnabled: false,
+      });
+      await db.insert(costEvents).values({
+        companyId: f.companyId,
+        agentId: f.agentId,
+        provider: "openai",
+        biller: "openai",
+        model: "gpt-test",
+        inputTokens: 1000,
+        outputTokens: 500,
+        costCents: 250,
+        occurredAt: new Date(),
+      });
+
+      await expect(f.services.agentSessions.sendMessage({
+        sessionId: session.sessionId,
+        companyId: f.companyId,
+        issueId: budgetIssue.id,
+        prompt: "Over budget",
+      })).rejects.toThrow(/budget|hard stop|exceeded/i);
+
+      const budgetRuns = await db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${budgetIssue.id}`));
+      expect(budgetRuns).toHaveLength(0);
+
+      // Clear budget policy so we can verify other plugins' recovery dispatch cleanly.
+      await db.delete(budgetPolicies).where(eq(budgetPolicies.companyId, f.companyId));
+
+      // 3. Other plugins' operation issues: explicit wakeup works immediately and
+      //    recovery dispatches abandoned ones after the launch grace window.
+      const otherPluginIssueId = randomUUID();
+      const aged = new Date(Date.now() - 3 * 60_000);
+      await db.insert(issues).values({
+        id: otherPluginIssueId,
+        companyId: f.companyId,
+        title: "Other plugin operation",
+        status: "todo",
+        assigneeAgentId: f.agentId,
+        originKind: "plugin:paperclip.missions:operation",
+        issueNumber: 702,
+        identifier: `MIS-${otherPluginIssueId.slice(0, 6)}`,
+        createdAt: aged,
+        updatedAt: aged,
+      });
+      const recovered = await f.recovery.reconcileStrandedAssignedIssues({
+        companyId: f.companyId,
+        issueId: otherPluginIssueId,
+        skipRelatedRecovery: true,
+      });
+      expect(recovered.assignmentDispatched).toBe(1);
     } finally {
       f.services.dispose();
     }

@@ -231,10 +231,18 @@ type BootstrapInput = {
   path?: string | null;
 };
 
+export type WikiActorContext = {
+  type: "user" | "agent" | "system";
+  userId?: string | null;
+  agentId?: string | null;
+  teamKeys?: string[] | null;
+};
+
 type SpaceInput = {
   companyId: string;
   wikiId?: string | null;
   spaceSlug?: string | null;
+  actor?: WikiActorContext | null;
 };
 
 type CreateSpaceInput = {
@@ -244,7 +252,9 @@ type CreateSpaceInput = {
   displayName?: string | null;
   folderMode?: "managed_subfolder" | "existing_local_folder" | null;
   accessScope?: "shared" | "personal" | "team" | null;
+  teamKey?: string | null;
   settings?: Record<string, unknown> | null;
+  actor?: WikiActorContext | null;
 };
 
 type UpdateSpaceInput = SpaceInput & {
@@ -260,6 +270,7 @@ type OperationInput = {
   operationType: "ingest" | "query" | "lint" | "file-as-page" | "index" | "distill" | "backfill";
   title?: string | null;
   prompt?: string | null;
+  actor?: WikiActorContext | null;
 };
 
 type OperationSpaceContext = {
@@ -276,6 +287,7 @@ type QuerySessionInput = {
   spaceSlug?: string | null;
   question: string;
   title?: string | null;
+  actor?: WikiActorContext | null;
 };
 
 type CaptureSourceInput = {
@@ -378,6 +390,7 @@ type WritePageInput = {
   sourceRefs?: unknown;
   operationId?: string | null;
   writer?: "agent_tool" | "board_ui" | "plugin_internal";
+  actor?: WikiActorContext | null;
 };
 
 type FileQueryAnswerInput = {
@@ -391,6 +404,7 @@ type FileQueryAnswerInput = {
   title?: string | null;
   contents?: string | null;
   expectedHash?: string | null;
+  actor?: WikiActorContext | null;
 };
 
 type ToolParams = Record<string, unknown>;
@@ -1351,11 +1365,57 @@ export async function ensureDefaultSpace(ctx: PluginContext, input: { companyId:
   return rows[0] ? wikiSpaceFromRow(rows[0]) : fallbackDefaultSpace({ companyId: input.companyId, wikiId });
 }
 
+function stringArrayField(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.map((item) => stringField(item)).filter((item): item is string => Boolean(item)))];
+}
+
+export function canAccessSpace(space: WikiSpace, actor?: WikiActorContext | null): boolean {
+  if (space.accessScope === "shared") return true;
+  const resolvedActor = actor ?? { type: "system" as const };
+  const memberUserIds = stringArrayField(space.settings.memberUserIds);
+  const memberAgentIds = stringArrayField(space.settings.memberAgentIds);
+  if (space.accessScope === "personal") {
+    if (resolvedActor.type === "user") {
+      return Boolean(resolvedActor.userId && space.ownerUserId && space.ownerUserId === resolvedActor.userId);
+    }
+    if (resolvedActor.type === "agent") {
+      return Boolean(resolvedActor.agentId && space.ownerAgentId && space.ownerAgentId === resolvedActor.agentId);
+    }
+    return !space.ownerUserId && !space.ownerAgentId;
+  }
+  if (space.accessScope === "team") {
+    if (resolvedActor.type === "user") {
+      if (!resolvedActor.userId) return false;
+      if (space.ownerUserId && space.ownerUserId === resolvedActor.userId) return true;
+      if (memberUserIds.includes(resolvedActor.userId)) return true;
+      if (space.teamKey && Array.isArray(resolvedActor.teamKeys) && resolvedActor.teamKeys.includes(space.teamKey)) {
+        return true;
+      }
+      return false;
+    }
+    if (resolvedActor.type === "agent") {
+      if (!resolvedActor.agentId) return false;
+      return space.ownerAgentId === resolvedActor.agentId || memberAgentIds.includes(resolvedActor.agentId);
+    }
+    return !space.ownerUserId && !space.ownerAgentId && !space.teamKey && memberUserIds.length === 0 && memberAgentIds.length === 0;
+  }
+  return false;
+}
+
+export function assertSpaceAccess(space: WikiSpace, actor?: WikiActorContext | null): void {
+  if (!canAccessSpace(space, actor)) {
+    throw new Error(`Access denied to ${space.accessScope} LLM Wiki space: ${space.slug}`);
+  }
+}
+
 export async function resolveSpace(ctx: PluginContext, input: SpaceInput): Promise<WikiSpace> {
   const wikiId = normalizeWikiId(input.wikiId);
   const slug = normalizeSpaceSlug(input.spaceSlug);
   if (slug === DEFAULT_SPACE_SLUG) {
-    return ensureDefaultSpace(ctx, { companyId: input.companyId, wikiId });
+    const space = await ensureDefaultSpace(ctx, { companyId: input.companyId, wikiId });
+    assertSpaceAccess(space, input.actor);
+    return space;
   }
   const rows = await ctx.db.query<WikiSpaceRow>(
     `SELECT id, company_id, wiki_id, slug, display_name, space_type, folder_mode, root_folder_key,
@@ -1367,14 +1427,18 @@ export async function resolveSpace(ctx: PluginContext, input: SpaceInput): Promi
     [input.companyId, wikiId, slug],
   );
   if (!rows[0]) throw new Error(`LLM Wiki space not found: ${slug}`);
-  return wikiSpaceFromRow(rows[0]);
+  const space = wikiSpaceFromRow(rows[0]);
+  assertSpaceAccess(space, input.actor);
+  return space;
 }
 
 async function resolveSpaceAnyStatus(ctx: PluginContext, input: SpaceInput): Promise<WikiSpace> {
   const wikiId = normalizeWikiId(input.wikiId);
   const slug = normalizeSpaceSlug(input.spaceSlug);
   if (slug === DEFAULT_SPACE_SLUG) {
-    return ensureDefaultSpace(ctx, { companyId: input.companyId, wikiId });
+    const space = await ensureDefaultSpace(ctx, { companyId: input.companyId, wikiId });
+    assertSpaceAccess(space, input.actor);
+    return space;
   }
   const rows = await ctx.db.query<WikiSpaceRow>(
     `SELECT id, company_id, wiki_id, slug, display_name, space_type, folder_mode, root_folder_key,
@@ -1386,10 +1450,16 @@ async function resolveSpaceAnyStatus(ctx: PluginContext, input: SpaceInput): Pro
     [input.companyId, wikiId, slug],
   );
   if (!rows[0]) throw new Error(`LLM Wiki space not found: ${slug}`);
-  return wikiSpaceFromRow(rows[0]);
+  const space = wikiSpaceFromRow(rows[0]);
+  assertSpaceAccess(space, input.actor);
+  return space;
 }
 
-export async function listSpaces(ctx: PluginContext, input: { companyId: string; wikiId?: string | null }): Promise<{ spaces: WikiSpace[] }> {
+export async function listSpaces(ctx: PluginContext, input: {
+  companyId: string;
+  wikiId?: string | null;
+  actor?: WikiActorContext | null;
+}): Promise<{ spaces: WikiSpace[] }> {
   const wikiId = normalizeWikiId(input.wikiId);
   await ensureDefaultSpace(ctx, { companyId: input.companyId, wikiId });
   const rows = await ctx.db.query<WikiSpaceRow>(
@@ -1401,7 +1471,8 @@ export async function listSpaces(ctx: PluginContext, input: { companyId: string;
       ORDER BY CASE WHEN slug = 'default' THEN 0 ELSE 1 END, display_name, slug`,
     [input.companyId, wikiId],
   );
-  const spaces = rows.length > 0 ? rows.map(wikiSpaceFromRow) : [fallbackDefaultSpace({ companyId: input.companyId, wikiId })];
+  const allSpaces = rows.length > 0 ? rows.map(wikiSpaceFromRow) : [fallbackDefaultSpace({ companyId: input.companyId, wikiId })];
+  const spaces = allSpaces.filter((space) => canAccessSpace(space, input.actor));
   return { spaces };
 }
 
@@ -1419,10 +1490,28 @@ export async function createSpace(ctx: PluginContext, input: CreateSpaceInput): 
   const accessScope = input.accessScope ?? "shared";
   const id = randomUUID();
   const pathPrefix = `spaces/${slug}`;
+  const rawSettings = input.settings ?? {};
+  const ownerUserId =
+    accessScope === "personal" || accessScope === "team"
+      ? (input.actor?.type === "user" ? stringField(input.actor.userId) : null)
+      : null;
+  const ownerAgentId =
+    accessScope === "personal" || accessScope === "team"
+      ? (input.actor?.type === "agent" ? stringField(input.actor.agentId) : null)
+      : null;
+  const teamKey = accessScope === "team"
+    ? (stringField(input.teamKey) ?? stringField(rawSettings.teamKey) ?? slug)
+    : null;
+  const normalizedSettings: Record<string, unknown> = { ...rawSettings };
+  if (accessScope === "team") {
+    const members = stringArrayField(rawSettings.memberUserIds);
+    if (ownerUserId && !members.includes(ownerUserId)) members.push(ownerUserId);
+    if (members.length > 0) normalizedSettings.memberUserIds = members;
+  }
   await ctx.db.execute(
     `INSERT INTO ${spaceTable(ctx)}
-       (id, company_id, wiki_id, slug, display_name, space_type, folder_mode, root_folder_key, path_prefix, access_scope, settings, status)
-     VALUES ($1, $2, $3, $4, $5, 'local_folder', $6, $7, $8, $9, $10::jsonb, 'active')`,
+       (id, company_id, wiki_id, slug, display_name, space_type, folder_mode, root_folder_key, path_prefix, access_scope, owner_user_id, owner_agent_id, team_key, settings, status)
+     VALUES ($1, $2, $3, $4, $5, 'local_folder', $6, $7, $8, $9, $11, $12, $13, $10::jsonb, 'active')`,
     [
       id,
       input.companyId,
@@ -1433,7 +1522,10 @@ export async function createSpace(ctx: PluginContext, input: CreateSpaceInput): 
       WIKI_ROOT_FOLDER_KEY,
       pathPrefix,
       accessScope,
-      jsonParam(input.settings ?? {}),
+      jsonParam(normalizedSettings),
+      ownerUserId,
+      ownerAgentId,
+      teamKey,
     ],
   );
   const space: WikiSpace = {
@@ -1448,10 +1540,10 @@ export async function createSpace(ctx: PluginContext, input: CreateSpaceInput): 
     pathPrefix,
     configuredRootPath: null,
     accessScope,
-    ownerUserId: null,
-    ownerAgentId: null,
-    teamKey: null,
-    settings: input.settings ?? {},
+    ownerUserId,
+    ownerAgentId,
+    teamKey,
+    settings: normalizedSettings,
     status: "active",
     createdAt: null,
     updatedAt: null,
@@ -1841,7 +1933,7 @@ async function upsertPageMetadata(ctx: PluginContext, input: {
 
 export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
   const wikiId = normalizeWikiId(input.wikiId);
-  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug, actor: input.actor });
   const path = assertPagePath(input.path);
   assertPageWriteAllowed(path, input.writer);
   const current = await readCurrentWithHash(ctx, input.companyId, path, space);
@@ -2332,7 +2424,7 @@ export async function createOperationIssue(ctx: PluginContext, input: OperationI
   const wikiId = normalizeWikiId(input.wikiId);
   const space = input.operationType === "distill" || input.operationType === "backfill"
     ? await requirePaperclipIngestionPolicy(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug }, "queue", { requireEnabledProfile: true })
-    : await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+    : await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug, actor: input.actor });
   const managedAgent = await resolveWikiAgentResource(ctx, input.companyId, { reconcileMissing: true });
   const managedProject = await resolveWikiProjectResource(ctx, input.companyId, { reconcileMissing: true });
   const operationId = randomUUID();
@@ -2359,6 +2451,9 @@ export async function createOperationIssue(ctx: PluginContext, input: OperationI
     originId,
   });
 
+  const requestedByUserId = input.actor?.type === "user" ? stringField(input.actor.userId) : null;
+  const requestedByAgentId = input.actor?.type === "agent" ? stringField(input.actor.agentId) : null;
+
   await ctx.db.execute(
     `INSERT INTO ${tableName(ctx.db.namespace, "wiki_operations")}
        (id, company_id, wiki_id, space_id, operation_type, status, hidden_issue_id, project_id, run_ids, cost_cents, warnings, metadata)
@@ -2375,6 +2470,8 @@ export async function createOperationIssue(ctx: PluginContext, input: OperationI
       jsonParam({
         ...operationMetadata(operationContext),
         ...(input.operationType === "query" && input.prompt ? { question: input.prompt } : {}),
+        ...(requestedByUserId ? { requestedByUserId } : {}),
+        ...(requestedByAgentId ? { requestedByAgentId } : {}),
         issueOriginId: originId,
         billingCode: operationBillingCode(wikiId, space),
       }),
@@ -3833,6 +3930,195 @@ async function markOperation(ctx: PluginContext, input: {
   );
 }
 
+type QuerySettlementState = {
+  status: "done" | "failed";
+  runId: string | null;
+  answer: string;
+  canonicalFinalResponse: boolean;
+  finalResponsePending?: boolean;
+  errorMessage?: string;
+  commentPublishedByServer: boolean;
+  commentId?: string | null;
+  operationDone: boolean;
+  sessionDone: boolean;
+  commentDone: boolean;
+  issueDone: boolean;
+};
+
+const QUERY_SETTLEMENT_MAX_ATTEMPTS = 3;
+
+function parseQuerySettlementState(raw: unknown): QuerySettlementState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.status !== "done" && obj.status !== "failed") return null;
+  return {
+    status: obj.status,
+    runId: typeof obj.runId === "string" ? obj.runId : null,
+    answer: typeof obj.answer === "string" ? obj.answer : "",
+    canonicalFinalResponse: obj.canonicalFinalResponse === true,
+    ...(obj.finalResponsePending === true ? { finalResponsePending: true } : {}),
+    ...(typeof obj.errorMessage === "string" ? { errorMessage: obj.errorMessage } : {}),
+    commentPublishedByServer: obj.commentPublishedByServer === true,
+    commentId: typeof obj.commentId === "string" ? obj.commentId : null,
+    operationDone: obj.operationDone === true,
+    sessionDone: obj.sessionDone === true,
+    commentDone: obj.commentDone === true,
+    issueDone: obj.issueDone === true,
+  };
+}
+
+function querySettlementIncomplete(settlement: QuerySettlementState): boolean {
+  return !settlement.operationDone || !settlement.sessionDone || !settlement.commentDone || !settlement.issueDone;
+}
+
+async function persistQuerySettlementProgress(
+  ctx: PluginContext,
+  companyId: string,
+  operationId: string,
+  settlement: QuerySettlementState,
+): Promise<void> {
+  await ctx.db.execute(
+    `UPDATE ${tableName(ctx.db.namespace, "wiki_operations")}
+        SET metadata = jsonb_set(metadata, '{settlement}', $3::jsonb, true),
+            updated_at = now()
+      WHERE company_id = $1 AND id = $2 AND status IN ('done', 'failed')`,
+    [companyId, operationId, jsonParam(settlement)],
+  );
+}
+
+/**
+ * Idempotently settle all terminal records for a query operation
+ * (`wiki_operations`, `wiki_query_sessions`, optional fallback issue comment,
+ * and hidden `public.issues` status). Retries only failed steps so comments and
+ * run_ids are never duplicated, and persists any remaining checklist items so
+ * later reconciliation can finish recovery after a partial failure.
+ */
+async function settleQueryLifecycle(
+  ctx: PluginContext,
+  input: {
+    companyId: string;
+    operationId: string;
+    issueId: string | null;
+    state: QuerySettlementState;
+    maxAttempts?: number;
+  },
+): Promise<{ complete: boolean; state: QuerySettlementState; errors: string[] }> {
+  const state: QuerySettlementState = { ...input.state };
+  if (state.status === "done" && state.commentPublishedByServer) {
+    state.commentDone = true;
+  }
+  if (!input.issueId) {
+    state.commentDone = true;
+    state.issueDone = true;
+  }
+  const maxAttempts = input.maxAttempts ?? QUERY_SETTLEMENT_MAX_ATTEMPTS;
+  let errors: string[] = [];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    errors = [];
+
+    if (!state.sessionDone) {
+      try {
+        await ctx.db.execute(
+          `UPDATE ${tableName(ctx.db.namespace, "wiki_query_sessions")}
+              SET status = $3,
+                  updated_at = now()
+            WHERE company_id = $1 AND id = $2 AND status = 'active'`,
+          [input.companyId, input.operationId, state.status === "done" ? "completed" : "failed"],
+        );
+        state.sessionDone = true;
+      } catch (err) {
+        errors.push(`session: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    if (!state.commentDone && input.issueId) {
+      try {
+        await ctx.issues.createComment(
+          input.issueId,
+          state.status === "done"
+            ? `Query completed.\n\n${state.answer.trim() || "_No answer text was streamed._"}`
+            : `Query failed: ${state.errorMessage ?? "agent session ended with an error"}`,
+          input.companyId,
+        );
+        state.commentDone = true;
+      } catch (err) {
+        errors.push(`comment: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    if (!state.issueDone && input.issueId) {
+      try {
+        await ctx.issues.update(
+          input.issueId,
+          {
+            status: state.status === "done" ? "done" : "blocked",
+            ...(state.runId ? { originRunId: state.runId } : {}),
+          },
+          input.companyId,
+        );
+        state.issueDone = true;
+      } catch (err) {
+        errors.push(`issue: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const opAlreadyPersisted = state.operationDone;
+    if (!state.operationDone) {
+      try {
+        const persistedSettlement: QuerySettlementState = { ...state, operationDone: true };
+        await markOperation(ctx, {
+          companyId: input.companyId,
+          operationId: input.operationId,
+          status: state.status,
+          runId: state.runId,
+          warning: state.status === "failed" ? (state.errorMessage ?? "agent session error") : null,
+          metadata: state.status === "done"
+            ? {
+                answerLength: state.answer.length,
+                answer: state.answer,
+                canonicalFinalResponse: state.canonicalFinalResponse,
+                ...(state.commentId ? { finalResponseCommentId: state.commentId } : {}),
+                ...(querySettlementIncomplete(persistedSettlement) ? { settlement: persistedSettlement } : {}),
+              }
+            : {
+                errorMessage: state.errorMessage ?? "agent session error",
+                canonicalFinalResponse: state.canonicalFinalResponse,
+                ...(state.finalResponsePending ? { finalResponsePending: true } : {}),
+                ...(querySettlementIncomplete(persistedSettlement) ? { settlement: persistedSettlement } : {}),
+              },
+        });
+        state.operationDone = true;
+      } catch (err) {
+        errors.push(`operation: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      try {
+        await persistQuerySettlementProgress(ctx, input.companyId, input.operationId, state);
+      } catch (err) {
+        ctx.logger.warn("LLM Wiki query settlement progress write failed", {
+          operationId: input.operationId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (!querySettlementIncomplete(state)) {
+      if (opAlreadyPersisted) {
+        // Already updated settlement progress above.
+      }
+      return { complete: true, state, errors: [] };
+    }
+  }
+
+  ctx.logger.warn("LLM Wiki query lifecycle settlement incomplete after retries; queued for reconciliation", {
+    operationId: input.operationId,
+    errors,
+    settlement: state,
+  });
+  return { complete: false, state, errors };
+}
+
 function isTerminalSessionEvent(event: AgentSessionEvent): boolean {
   return event.eventType === "done" || event.eventType === "error";
 }
@@ -3840,7 +4126,12 @@ function isTerminalSessionEvent(event: AgentSessionEvent): boolean {
 export async function startWikiQuerySession(ctx: PluginContext, input: QuerySessionInput) {
   const question = requireString(input.question, "question");
   const wikiId = normalizeWikiId(input.wikiId);
-  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const space = await resolveSpace(ctx, {
+    companyId: input.companyId,
+    wikiId,
+    spaceSlug: input.spaceSlug,
+    actor: input.actor,
+  });
   const operation = await createOperationIssue(ctx, {
     companyId: input.companyId,
     wikiId,
@@ -3848,6 +4139,7 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
     operationType: "query",
     title: input.title ?? `Query LLM Wiki: ${question.slice(0, 72)}`,
     prompt: question,
+    actor: input.actor,
   });
   const agentId = operation.issue.assigneeAgentId;
   const channel = queryStreamChannel(operation.operationId);
@@ -3881,126 +4173,188 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
     throw new Error(warning);
   }
 
-  const session = await ctx.agents.sessions.create(agentId, input.companyId, {
-    taskKey: `plugin:${PLUGIN_ID}:session:wiki:${wikiId}:query:${operation.operationId}`,
-    reason: "LLM Wiki query session",
-  });
-  await ctx.db.execute(
-    `INSERT INTO ${tableName(ctx.db.namespace, "wiki_query_sessions")}
-       (id, company_id, wiki_id, space_id, hidden_issue_id, agent_session_id, status, filed_outputs)
-     VALUES ($1, $2, $3, $6, $4, $5, 'active', '[]'::jsonb)`,
-    [operation.operationId, input.companyId, wikiId, operation.issue.id, session.sessionId, space.id],
-  );
-
-  const prompt = buildQueryPrompt({ companyId: input.companyId, wikiId, space, question });
-  ctx.streams.open(channel, input.companyId);
-  ctx.streams.emit(channel, {
-    type: "query.started",
-    operationId: operation.operationId,
-    querySessionId: operation.operationId,
-    issueId: operation.issue.id,
-    sessionId: session.sessionId,
-    question,
-  });
-
+  let session: { sessionId: string } | null = null;
+  let sessionRowInserted = false;
+  let streamOpened = false;
   let lastRunId: string | null = null;
   let answer = "";
   // Serialize every lifecycle write so a fast terminal event can never be
   // overwritten by the later "running" bookkeeping.
-  let terminal: { status: "done" | "failed"; answer: string; runId: string; errorMessage?: string } | null = null;
+  let terminal: {
+    status: "done" | "failed";
+    answer: string;
+    canonicalFinalResponse: boolean;
+    runId: string;
+    errorMessage?: string;
+  } | null = null;
   let lifecycle: Promise<void> = Promise.resolve();
   const enqueue = (work: () => Promise<unknown>) => {
     lifecycle = lifecycle.then(async () => { await work(); }).catch((err) => {
       ctx.logger.warn("LLM Wiki query lifecycle update failed", { error: err instanceof Error ? err.message : String(err) });
     });
   };
-  const sendResult = await ctx.agents.sessions.sendMessage(session.sessionId, input.companyId, {
-    prompt,
-    reason: "LLM Wiki query",
-    issueId: operation.issue.id,
-    onEvent: (event) => {
-      if (terminal) return;
-      if (event.runId && lastRunId && event.runId !== lastRunId) return;
-      if (event.eventType === "chunk" && event.stream !== "stderr" && event.message) {
-        answer += event.message;
-      }
-      ctx.streams.emit(channel, {
-        type: "agent.event",
-        operationId: operation.operationId,
-        querySessionId: operation.operationId,
-        eventType: event.eventType,
-        stream: event.stream,
-        message: event.message,
-        payload: event.payload,
-        runId: event.runId,
-        seq: event.seq,
-      });
-      if (isTerminalSessionEvent(event)) {
-        const finalStatus = event.eventType === "done" ? "done" : "failed";
-        const eventPayload = event.payload && typeof event.payload === "object"
-          ? event.payload as Record<string, unknown>
-          : null;
-        const isCanonicalFinal = eventPayload?.canonicalFinalResponse === true;
-        if (event.eventType === "done") {
-          const payloadFinal = typeof eventPayload?.finalText === "string" ? eventPayload.finalText : "";
-          const canonical = payloadFinal.trim() || (event.message ?? "").trim();
-          if (isCanonicalFinal) {
-            // For native runs resolved through the server's committed
-            // publication decision, never fall back to raw streamed chunks.
-            answer = canonical;
-          } else if (canonical) {
-            answer = canonical;
-          }
+
+  let sendResult: { runId: string };
+  try {
+    session = await ctx.agents.sessions.create(agentId, input.companyId, {
+      taskKey: `plugin:${PLUGIN_ID}:session:wiki:${wikiId}:query:${operation.operationId}`,
+      reason: "LLM Wiki query session",
+    });
+    await ctx.db.execute(
+      `INSERT INTO ${tableName(ctx.db.namespace, "wiki_query_sessions")}
+         (id, company_id, wiki_id, space_id, hidden_issue_id, agent_session_id, status, filed_outputs)
+       VALUES ($1, $2, $3, $6, $4, $5, 'active', '[]'::jsonb)`,
+      [operation.operationId, input.companyId, wikiId, operation.issue.id, session.sessionId, space.id],
+    );
+    sessionRowInserted = true;
+
+    const prompt = buildQueryPrompt({ companyId: input.companyId, wikiId, space, question });
+    ctx.streams.open(channel, input.companyId);
+    streamOpened = true;
+    ctx.streams.emit(channel, {
+      type: "query.started",
+      operationId: operation.operationId,
+      querySessionId: operation.operationId,
+      issueId: operation.issue.id,
+      sessionId: session.sessionId,
+      question,
+    });
+
+    sendResult = await ctx.agents.sessions.sendMessage(session.sessionId, input.companyId, {
+      prompt,
+      reason: "LLM Wiki query",
+      issueId: operation.issue.id,
+      onEvent: (event) => {
+        if (terminal) return;
+        if (event.runId && lastRunId && event.runId !== lastRunId) return;
+        if (event.eventType === "chunk" && event.stream !== "stderr" && event.message) {
+          answer += event.message;
         }
-        const errorMessage = event.eventType === "error"
-          ? (event.message ?? "agent session error")
-          : undefined;
-        terminal = { status: finalStatus, answer, runId: event.runId, ...(errorMessage ? { errorMessage } : {}) };
         ctx.streams.emit(channel, {
-          type: event.eventType === "done" ? "query.done" : "query.error",
+          type: "agent.event",
           operationId: operation.operationId,
           querySessionId: operation.operationId,
-          issueId: operation.issue.id,
-          sessionId: session.sessionId,
-          runId: event.runId,
-          answer,
-          canonicalFinalResponse: isCanonicalFinal,
+          eventType: event.eventType,
+          stream: event.stream,
           message: event.message,
-        });
-        ctx.streams.close(channel);
-        const finalAnswer = answer;
-        enqueue(() => markOperation(ctx, {
-          companyId: input.companyId,
-          operationId: operation.operationId,
-          status: finalStatus,
+          payload: event.payload,
           runId: event.runId,
-          warning: event.eventType === "error" ? event.message : null,
-          metadata: event.eventType === "done"
-            ? { answerLength: finalAnswer.length, answer: finalAnswer }
-            : { errorMessage: errorMessage ?? "agent session error" },
-        }));
-        enqueue(() => ctx.db.execute(
-          `UPDATE ${tableName(ctx.db.namespace, "wiki_query_sessions")}
-              SET status = $3,
-                  updated_at = now()
-            WHERE company_id = $1 AND id = $2 AND status = 'active'`,
-          [input.companyId, operation.operationId, finalStatus === "done" ? "completed" : "failed"],
-        ));
-        enqueue(() => ctx.issues.createComment(
-          operation.issue.id,
-          event.eventType === "done"
-            ? `Query completed.\n\n${finalAnswer.trim() || "_No answer text was streamed._"}`
-            : `Query failed: ${event.message ?? "agent session ended with an error"}`,
-          input.companyId,
-        ));
-        enqueue(() => ctx.issues.update(
-          operation.issue.id,
-          { status: event.eventType === "done" ? "done" : "blocked", originRunId: event.runId },
-          input.companyId,
-        ));
-      }
-    },
-  });
+          seq: event.seq,
+        });
+        if (isTerminalSessionEvent(event)) {
+          const finalStatus = event.eventType === "done" ? "done" : "failed";
+          const eventPayload = event.payload && typeof event.payload === "object"
+            ? event.payload as Record<string, unknown>
+            : null;
+          const isCanonicalFinal = eventPayload?.canonicalFinalResponse === true;
+          const finalResponsePending = eventPayload?.finalResponsePending === true;
+          const commentId = typeof eventPayload?.finalResponseCommentId === "string"
+            ? eventPayload.finalResponseCommentId
+            : null;
+          const commentPublishedByServer =
+            eventPayload?.finalResponseCommentPublished === true || commentId !== null;
+          if (event.eventType === "done") {
+            const payloadFinal = typeof eventPayload?.finalText === "string" ? eventPayload.finalText : "";
+            const canonical = payloadFinal.trim() || (event.message ?? "").trim();
+            if (isCanonicalFinal) {
+              // For native runs resolved through the server's committed
+              // publication decision, never fall back to raw streamed chunks.
+              answer = canonical;
+            } else if (canonical) {
+              answer = canonical;
+            }
+          }
+          const errorMessage = event.eventType === "error"
+            ? (event.message ?? "agent session error")
+            : undefined;
+          terminal = {
+            status: finalStatus,
+            answer,
+            canonicalFinalResponse: isCanonicalFinal,
+            runId: event.runId,
+            ...(errorMessage ? { errorMessage } : {}),
+          };
+          ctx.streams.emit(channel, {
+            type: event.eventType === "done" ? "query.done" : "query.error",
+            operationId: operation.operationId,
+            querySessionId: operation.operationId,
+            issueId: operation.issue.id,
+            sessionId: session!.sessionId,
+            runId: event.runId,
+            answer,
+            canonicalFinalResponse: isCanonicalFinal,
+            ...(finalResponsePending ? { finalResponsePending: true } : {}),
+            message: event.message,
+          });
+          ctx.streams.close(channel);
+          const settlementState: QuerySettlementState = {
+            status: finalStatus,
+            runId: event.runId,
+            answer,
+            canonicalFinalResponse: isCanonicalFinal,
+            ...(finalResponsePending ? { finalResponsePending: true } : {}),
+            ...(errorMessage ? { errorMessage } : {}),
+            commentPublishedByServer,
+            commentId,
+            operationDone: false,
+            sessionDone: false,
+            commentDone: finalStatus === "done" && commentPublishedByServer,
+            issueDone: false,
+          };
+          enqueue(() => settleQueryLifecycle(ctx, {
+            companyId: input.companyId,
+            operationId: operation.operationId,
+            issueId: operation.issue.id,
+            state: settlementState,
+          }));
+        }
+      },
+    });
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    if (streamOpened) {
+      ctx.streams.emit(channel, {
+        type: "query.error",
+        operationId: operation.operationId,
+        querySessionId: operation.operationId,
+        issueId: operation.issue.id,
+        sessionId: session?.sessionId ?? null,
+        runId: null,
+        answer: "",
+        canonicalFinalResponse: false,
+        message: errorMessage,
+      });
+      ctx.streams.close(channel);
+    }
+    await settleQueryLifecycle(ctx, {
+      companyId: input.companyId,
+      operationId: operation.operationId,
+      issueId: operation.issue.id,
+      state: {
+        status: "failed",
+        runId: null,
+        answer: "",
+        canonicalFinalResponse: false,
+        errorMessage,
+        commentPublishedByServer: false,
+        commentId: null,
+        operationDone: false,
+        sessionDone: !sessionRowInserted,
+        commentDone: false,
+        issueDone: false,
+      },
+    });
+    if (session) {
+      await ctx.agents.sessions.close(session.sessionId, input.companyId).catch((closeErr) => {
+        ctx.logger.warn("LLM Wiki failed to close agent session after sendMessage failure", {
+          operationId: operation.operationId,
+          sessionId: session?.sessionId,
+          error: closeErr instanceof Error ? closeErr.message : String(closeErr),
+        });
+      });
+    }
+    throw err;
+  }
   lastRunId = sendResult.runId;
 
   // Only record "running" if the run has not already reached a terminal state.
@@ -4019,11 +4373,16 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
     }
   });
   await lifecycle;
-  const finished = terminal as { status: "done" | "failed"; answer: string; errorMessage?: string } | null;
+  const finished = terminal as {
+    status: "done" | "failed";
+    answer: string;
+    canonicalFinalResponse: boolean;
+    errorMessage?: string;
+  } | null;
 
   return {
     status: finished ? finished.status : "running",
-    ...(finished ? { answer: finished.answer } : {}),
+    ...(finished ? { answer: finished.answer, canonicalFinalResponse: finished.canonicalFinalResponse } : {}),
     ...(finished?.errorMessage ? { errorMessage: finished.errorMessage } : {}),
     wikiId,
     spaceSlug: space.slug,
@@ -4038,7 +4397,36 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
 
 export async function fileQueryAnswerAsPage(ctx: PluginContext, input: FileQueryAnswerInput) {
   const wikiId = normalizeWikiId(input.wikiId);
-  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const space = await resolveSpace(ctx, {
+    companyId: input.companyId,
+    wikiId,
+    spaceSlug: input.spaceSlug,
+    actor: input.actor,
+  });
+  if (input.querySessionId) {
+    const queryRows = await ctx.db.query<{ id: string; space_id: string | null; metadata: unknown }>(
+      `SELECT op.id, op.space_id, op.metadata
+         FROM ${tableName(ctx.db.namespace, "wiki_operations")} op
+        WHERE op.company_id = $1 AND op.id = $2 AND op.operation_type = 'query'
+        LIMIT 1`,
+      [input.companyId, input.querySessionId],
+    );
+    const queryOp = queryRows[0] ?? null;
+    if (queryOp) {
+      if (queryOp.space_id && queryOp.space_id !== space.id) {
+        throw new Error("Query session does not belong to this wiki space");
+      }
+      const meta = jsonObject(queryOp.metadata);
+      const ownerUserId = stringField(meta.requestedByUserId);
+      const ownerAgentId = stringField(meta.requestedByAgentId);
+      if (input.actor?.type === "user" && ownerUserId && ownerUserId !== input.actor.userId) {
+        throw new Error("Access denied to another user's query session");
+      }
+      if (input.actor?.type === "agent" && ownerAgentId && ownerAgentId !== input.actor.agentId) {
+        throw new Error("Access denied to another agent's query session");
+      }
+    }
+  }
   const path = assertPagePath(input.path);
   const title = stringField(input.title) ?? inferTitle(path, input.contents ?? input.answer ?? "");
   const answer = stringField(input.answer);
@@ -4056,6 +4444,7 @@ export async function fileQueryAnswerAsPage(ctx: PluginContext, input: FileQuery
     operationType: "file-as-page",
     title: `File LLM Wiki answer as ${path}`,
     prompt: input.question ?? answer ?? `Write ${path}`,
+    actor: input.actor,
   });
   const result = await writeWikiPage(ctx, {
     companyId: input.companyId,
@@ -4067,6 +4456,7 @@ export async function fileQueryAnswerAsPage(ctx: PluginContext, input: FileQuery
     summary: `Filed query answer as ${path}`,
     sourceRefs: input.querySessionId ? [{ querySessionId: input.querySessionId }] : [],
     operationId: operation.operationId,
+    actor: input.actor,
   });
   const affectedPage = {
     path,
@@ -4091,10 +4481,10 @@ export async function fileQueryAnswerAsPage(ctx: PluginContext, input: FileQuery
   if (input.querySessionId) {
     await ctx.db.execute(
       `UPDATE ${tableName(ctx.db.namespace, "wiki_query_sessions")}
-          SET filed_outputs = filed_outputs || $3::jsonb,
+          SET filed_outputs = CASE WHEN filed_outputs @> $3::jsonb THEN filed_outputs ELSE filed_outputs || $3::jsonb END,
               updated_at = now()
-        WHERE company_id = $1 AND id = $2`,
-      [input.companyId, input.querySessionId, jsonArrayParam([affectedPage])],
+        WHERE company_id = $1 AND id = $2 AND space_id = $4`,
+      [input.companyId, input.querySessionId, jsonArrayParam([affectedPage]), space.id],
     );
   }
 
@@ -4385,9 +4775,10 @@ export async function listPages(ctx: PluginContext, input: {
   pageType?: string | null;
   includeRaw?: boolean;
   limit?: number | null;
+  actor?: WikiActorContext | null;
 }): Promise<{ pages: WikiPageRow[]; sources: WikiSourceRow[] }> {
   const wikiId = normalizeWikiId(input.wikiId);
-  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug, actor: input.actor });
   const limit = normalizeLimit(input.limit, 500, LOCAL_BROWSE_FILE_LIMIT);
   const params: unknown[] = [input.companyId, wikiId, space.id];
   let pageFilter = "";
@@ -4431,7 +4822,7 @@ export async function listPages(ctx: PluginContext, input: {
 
   let sources: WikiSourceRow[] = [];
   if (input.includeRaw) {
-    sources = (await listSources(ctx, { companyId: input.companyId, wikiId, spaceSlug: space.slug, limit, onlyReadable: true })).sources;
+    sources = (await listSources(ctx, { companyId: input.companyId, wikiId, spaceSlug: space.slug, limit, onlyReadable: true, actor: input.actor })).sources;
     sources = mergeLocalSourceRows(sources, await listLocalFiles(ctx, { companyId: input.companyId, space, relativePath: "raw" }));
   }
   return { pages: pagesWithLocalFiles, sources };
@@ -4443,9 +4834,10 @@ export async function listSources(ctx: PluginContext, input: {
   spaceSlug?: string | null;
   limit?: number | null;
   onlyReadable?: boolean;
+  actor?: WikiActorContext | null;
 }): Promise<{ sources: WikiSourceRow[] }> {
   const wikiId = normalizeWikiId(input.wikiId);
-  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug, actor: input.actor });
   const limit = normalizeLimit(input.limit, 500, LOCAL_BROWSE_FILE_LIMIT);
   const rows = await ctx.db.query<{ raw_path: string; title: string | null; source_type: string; url: string | null; status: string; created_at: string }>(
     `SELECT raw_path, title, source_type, url, status, created_at::text AS created_at
@@ -4470,9 +4862,15 @@ export async function listSources(ctx: PluginContext, input: {
   };
 }
 
-export async function readWikiPage(ctx: PluginContext, input: { companyId: string; wikiId?: string | null; spaceSlug?: string | null; path: string }) {
+export async function readWikiPage(ctx: PluginContext, input: {
+  companyId: string;
+  wikiId?: string | null;
+  spaceSlug?: string | null;
+  path: string;
+  actor?: WikiActorContext | null;
+}) {
   const wikiId = normalizeWikiId(input.wikiId);
-  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug, actor: input.actor });
   const path = assertWikiPath(input.path);
   const contents = await ctx.localFolders.readText(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
   const meta = await ctx.db.query<{ title: string | null; page_type: string | null; backlinks: unknown; source_refs: unknown; updated_at: string }>(
@@ -4956,6 +5354,248 @@ export async function getDistillationPageProvenance(ctx: PluginContext, input: {
   return { binding, runs: relatedRuns, snapshot, cursor };
 }
 
+type RawOperationRow = {
+  id: string;
+  operation_type: string;
+  status: string;
+  hidden_issue_id: string | null;
+  hidden_issue_identifier: string | null;
+  hidden_issue_title: string | null;
+  hidden_issue_status: string | null;
+  project_id: string | null;
+  run_ids: unknown;
+  cost_cents: number;
+  warnings: unknown;
+  affected_pages: unknown;
+  metadata: unknown;
+  created_at: string;
+  updated_at: string;
+};
+
+function sanitizePublicOperationMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const {
+    question: _question,
+    answer: _answer,
+    errorMessage: _errorMessage,
+    settlement: _settlement,
+    ...publicMetadata
+  } = metadata;
+  return publicMetadata;
+}
+
+function sanitizeQueryHistoryMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const { settlement: _settlement, ...historyMetadata } = metadata;
+  return historyMetadata;
+}
+
+function mapOperationRow(row: RawOperationRow, metadata: Record<string, unknown>): WikiOperationRow {
+  return {
+    id: row.id,
+    operationType: row.operation_type,
+    status: row.status,
+    hiddenIssueId: row.hidden_issue_id,
+    hiddenIssueIdentifier: row.hidden_issue_identifier,
+    hiddenIssueTitle: row.hidden_issue_title,
+    hiddenIssueStatus: row.hidden_issue_status,
+    projectId: row.project_id,
+    runIds: Array.isArray(row.run_ids) ? row.run_ids : [],
+    costCents: Number(row.cost_cents ?? 0),
+    warnings: Array.isArray(row.warnings) ? row.warnings : [],
+    affectedPages: Array.isArray(row.affected_pages) ? row.affected_pages : [],
+    metadata,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function canActorReadQueryOperation(
+  space: WikiSpace,
+  metadata: Record<string, unknown>,
+  actor?: WikiActorContext | null,
+): boolean {
+  if (!canAccessSpace(space, actor)) return false;
+  const resolvedActor = actor ?? { type: "system" as const };
+  const ownerUserId = stringField(metadata.requestedByUserId);
+  const ownerAgentId = stringField(metadata.requestedByAgentId);
+  if (resolvedActor.type === "user") {
+    if (!resolvedActor.userId) return false;
+    if (ownerUserId) return ownerUserId === resolvedActor.userId;
+    // Unattributed historical rows are visible only inside the user's own personal space.
+    return space.accessScope === "personal" && space.ownerUserId === resolvedActor.userId;
+  }
+  if (resolvedActor.type === "agent") {
+    if (!resolvedActor.agentId) return false;
+    return ownerAgentId === resolvedActor.agentId;
+  }
+  return true;
+}
+
+/**
+ * Reconcile query operations whose terminal writes partially failed (A19-R04)
+ * or whose canonical native answer published late (A19-R05).
+ */
+export async function reconcilePendingQueryOperations(
+  ctx: PluginContext,
+  input: {
+    companyId: string;
+    rows: Array<{ row: RawOperationRow; metadata: Record<string, unknown> }>;
+  },
+): Promise<Array<{ row: RawOperationRow; metadata: Record<string, unknown> }>> {
+  const reconciled: Array<{ row: RawOperationRow; metadata: Record<string, unknown> }> = [];
+  for (const item of input.rows) {
+    let { row, metadata } = item;
+    if (row.operation_type !== "query") {
+      reconciled.push(item);
+      continue;
+    }
+
+    const settlement = parseQuerySettlementState(metadata.settlement);
+    if (settlement && querySettlementIncomplete(settlement)) {
+      const result = await settleQueryLifecycle(ctx, {
+        companyId: input.companyId,
+        operationId: row.id,
+        issueId: row.hidden_issue_id,
+        state: settlement,
+        maxAttempts: 2,
+      });
+      row = { ...row, status: result.state.status };
+      metadata = {
+        ...metadata,
+        ...(result.state.status === "done"
+          ? {
+              answerLength: result.state.answer.length,
+              answer: result.state.answer,
+              canonicalFinalResponse: result.state.canonicalFinalResponse,
+            }
+          : {
+              errorMessage: result.state.errorMessage ?? "agent session error",
+              canonicalFinalResponse: result.state.canonicalFinalResponse,
+              ...(result.state.finalResponsePending ? { finalResponsePending: true } : {}),
+            }),
+        settlement: result.state,
+      };
+      reconciled.push({ row, metadata });
+      continue;
+    }
+
+    // Recovery when markOperation itself failed during terminal handling while
+    // the hidden issue already reached a terminal state, OR when a native run's
+    // canonical comment published late after an initial pending timeout.
+    const hiddenStatus = row.hidden_issue_status;
+    const isUnsettledOp = row.status === "queued" || row.status === "running";
+    const isPendingLatePublication = row.status === "failed" && metadata.finalResponsePending === true;
+
+    if (row.hidden_issue_id && ((isUnsettledOp && (hiddenStatus === "done" || hiddenStatus === "blocked")) || isPendingLatePublication)) {
+      try {
+        const comments = await ctx.issues.listComments(row.hidden_issue_id, input.companyId);
+        const publishedComment = [...comments]
+          .reverse()
+          .find((comment) => {
+            const body = typeof comment.body === "string" ? comment.body.trim() : "";
+            return body.length > 0 && !body.startsWith("Query failed:");
+          });
+
+        if (isPendingLatePublication && publishedComment) {
+          const lateAnswer = publishedComment.body.trim();
+          const lateState: QuerySettlementState = {
+            status: "done",
+            runId: Array.isArray(row.run_ids) && typeof row.run_ids[0] === "string" ? row.run_ids[0] : null,
+            answer: lateAnswer,
+            canonicalFinalResponse: true,
+            commentPublishedByServer: true,
+            commentId: publishedComment.id,
+            operationDone: true,
+            sessionDone: false,
+            commentDone: true,
+            issueDone: false,
+          };
+          await ctx.db.execute(
+            `UPDATE ${tableName(ctx.db.namespace, "wiki_operations")}
+                SET status = 'done',
+                    metadata = (metadata - 'finalResponsePending' - 'errorMessage') || $3::jsonb,
+                    updated_at = now()
+              WHERE company_id = $1 AND id = $2`,
+            [
+              input.companyId,
+              row.id,
+              jsonParam({
+                answerLength: lateAnswer.length,
+                answer: lateAnswer,
+                canonicalFinalResponse: true,
+                finalResponseCommentId: publishedComment.id,
+                settlement: lateState,
+              }),
+            ],
+          );
+          await ctx.db.execute(
+            `UPDATE ${tableName(ctx.db.namespace, "wiki_query_sessions")}
+                SET status = 'completed',
+                    updated_at = now()
+              WHERE company_id = $1 AND id = $2 AND status IN ('active', 'failed')`,
+            [input.companyId, row.id],
+          );
+          await ctx.issues.update(row.hidden_issue_id, { status: "done" }, input.companyId);
+          row = { ...row, status: "done", hidden_issue_status: "done" };
+          const { finalResponsePending: _pending, errorMessage: _err, ...restMeta } = metadata;
+          metadata = {
+            ...restMeta,
+            answerLength: lateAnswer.length,
+            answer: lateAnswer,
+            canonicalFinalResponse: true,
+            finalResponseCommentId: publishedComment.id,
+          };
+        } else if (isUnsettledOp && (hiddenStatus === "done" || hiddenStatus === "blocked")) {
+          const recoveredStatus = hiddenStatus === "done" ? "done" : "failed";
+          const recoveredAnswer = recoveredStatus === "done" && publishedComment ? publishedComment.body.trim() : "";
+          const recoveredError = recoveredStatus === "failed"
+            ? (typeof metadata.errorMessage === "string" ? metadata.errorMessage : "agent session error")
+            : undefined;
+          const recovered = await settleQueryLifecycle(ctx, {
+            companyId: input.companyId,
+            operationId: row.id,
+            issueId: row.hidden_issue_id,
+            state: {
+              status: recoveredStatus,
+              runId: Array.isArray(row.run_ids) && typeof row.run_ids[0] === "string" ? row.run_ids[0] : null,
+              answer: recoveredAnswer,
+              canonicalFinalResponse: recoveredStatus === "done",
+              ...(recoveredError ? { errorMessage: recoveredError } : {}),
+              commentPublishedByServer: Boolean(publishedComment),
+              commentId: publishedComment?.id ?? null,
+              operationDone: false,
+              sessionDone: false,
+              commentDone: true,
+              issueDone: true,
+            },
+            maxAttempts: 2,
+          });
+          row = { ...row, status: recovered.state.status };
+          metadata = {
+            ...metadata,
+            ...(recovered.state.status === "done"
+              ? {
+                  answerLength: recovered.state.answer.length,
+                  answer: recovered.state.answer,
+                  canonicalFinalResponse: true,
+                }
+              : {
+                  errorMessage: recovered.state.errorMessage ?? "agent session error",
+                }),
+          };
+        }
+      } catch (err) {
+        ctx.logger.warn("LLM Wiki query reconciliation check failed", {
+          operationId: row.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    reconciled.push({ row, metadata });
+  }
+  return reconciled;
+}
+
 export async function listOperations(ctx: PluginContext, input: {
   companyId: string;
   wikiId?: string | null;
@@ -4963,10 +5603,22 @@ export async function listOperations(ctx: PluginContext, input: {
   operationType?: string | null;
   status?: string | null;
   limit?: number | null;
+  offset?: number | null;
+  operationIds?: string[] | null;
+  actor?: WikiActorContext | null;
 }): Promise<{ operations: WikiOperationRow[] }> {
   const wikiId = normalizeWikiId(input.wikiId);
-  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const space = await resolveSpace(ctx, {
+    companyId: input.companyId,
+    wikiId,
+    spaceSlug: input.spaceSlug,
+    actor: input.actor,
+  });
   const limit = normalizeLimit(input.limit, 50, 500);
+  const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset > 0
+    ? Math.floor(input.offset)
+    : 0;
+  const trackedIds = stringArrayField(input.operationIds).slice(0, 100);
   const params: unknown[] = [input.companyId, wikiId, space.id];
   const filters: string[] = [];
   if (input.operationType && input.operationType !== "all") {
@@ -4977,26 +5629,12 @@ export async function listOperations(ctx: PluginContext, input: {
     params.push(input.status);
     filters.push(`op.status = $${params.length}`);
   }
-  params.push(limit);
   const filterSql = filters.length ? ` AND ${filters.join(" AND ")}` : "";
-  const rows = await ctx.db.query<{
-    id: string;
-    operation_type: string;
-    status: string;
-    hidden_issue_id: string | null;
-    hidden_issue_identifier: string | null;
-    hidden_issue_title: string | null;
-    hidden_issue_status: string | null;
-    project_id: string | null;
-    run_ids: unknown;
-    cost_cents: number;
-    warnings: unknown;
-    affected_pages: unknown;
-    metadata: unknown;
-    created_at: string;
-    updated_at: string;
-  }>(
-    `SELECT op.id, op.operation_type, op.status, op.hidden_issue_id, op.project_id,
+  params.push(limit, offset);
+  const limitParam = params.length - 1;
+  const offsetParam = params.length;
+
+  const baseSelect = `SELECT op.id, op.operation_type, op.status, op.hidden_issue_id, op.project_id,
             op.run_ids, op.cost_cents, op.warnings, op.affected_pages, op.metadata,
             op.created_at::text AS created_at, op.updated_at::text AS updated_at,
             issue.identifier AS hidden_issue_identifier,
@@ -5004,28 +5642,153 @@ export async function listOperations(ctx: PluginContext, input: {
             issue.status::text AS hidden_issue_status
        FROM ${tableName(ctx.db.namespace, "wiki_operations")} op
        LEFT JOIN public.issues issue ON issue.id = op.hidden_issue_id
-      WHERE op.company_id = $1 AND op.wiki_id = $2 AND op.space_id = $3${filterSql}
+      WHERE op.company_id = $1 AND op.wiki_id = $2 AND op.space_id = $3${filterSql}`;
+
+  const rows = await ctx.db.query<RawOperationRow>(
+    `${baseSelect}
       ORDER BY op.created_at DESC
-      LIMIT $${params.length}`,
+      LIMIT $${limitParam} OFFSET $${offsetParam}`,
     params,
   );
+
+  const byId = new Map<string, RawOperationRow>();
+  for (const row of rows) byId.set(row.id, row);
+
+  const missingTracked = trackedIds.filter((id) => !byId.has(id));
+  if (missingTracked.length > 0) {
+    const trackedParams: unknown[] = [input.companyId, wikiId, space.id];
+    const trackedFilters: string[] = [];
+    if (input.operationType && input.operationType !== "all") {
+      trackedParams.push(input.operationType);
+      trackedFilters.push(`op.operation_type = $${trackedParams.length}`);
+    }
+    trackedParams.push(missingTracked);
+    const trackedSql = trackedFilters.length ? ` AND ${trackedFilters.join(" AND ")}` : "";
+    const extraRows = await ctx.db.query<RawOperationRow>(
+      `SELECT op.id, op.operation_type, op.status, op.hidden_issue_id, op.project_id,
+              op.run_ids, op.cost_cents, op.warnings, op.affected_pages, op.metadata,
+              op.created_at::text AS created_at, op.updated_at::text AS updated_at,
+              issue.identifier AS hidden_issue_identifier,
+              issue.title AS hidden_issue_title,
+              issue.status::text AS hidden_issue_status
+         FROM ${tableName(ctx.db.namespace, "wiki_operations")} op
+         LEFT JOIN public.issues issue ON issue.id = op.hidden_issue_id
+        WHERE op.company_id = $1 AND op.wiki_id = $2 AND op.space_id = $3${trackedSql}
+          AND op.id = ANY($${trackedParams.length}::uuid[])`,
+      trackedParams,
+    );
+    for (const row of extraRows) byId.set(row.id, row);
+  }
+
+  const ordered = [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
   return {
-    operations: rows.map((row) => ({
-      id: row.id,
-      operationType: row.operation_type,
-      status: row.status,
-      hiddenIssueId: row.hidden_issue_id,
-      hiddenIssueIdentifier: row.hidden_issue_identifier,
-      hiddenIssueTitle: row.hidden_issue_title,
-      hiddenIssueStatus: row.hidden_issue_status,
-      projectId: row.project_id,
-      runIds: Array.isArray(row.run_ids) ? row.run_ids : [],
-      costCents: Number(row.cost_cents ?? 0),
-      warnings: Array.isArray(row.warnings) ? row.warnings : [],
-      affectedPages: Array.isArray(row.affected_pages) ? row.affected_pages : [],
-      metadata: jsonObject(row.metadata),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    })),
+    operations: ordered.map((row) => mapOperationRow(row, sanitizePublicOperationMetadata(jsonObject(row.metadata)))),
+  };
+}
+
+/**
+ * Actor-scoped query history for the Ask tab. Enforces space access and
+ * per-user query ownership, always recovers active (`queued`/`running`) and
+ * explicitly tracked `operationIds` even outside the latest 50 rows, and
+ * reconciles partially failed terminal writes or late canonical publications.
+ */
+export async function listQueryHistory(ctx: PluginContext, input: {
+  companyId: string;
+  wikiId?: string | null;
+  spaceSlug?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+  operationIds?: string[] | null;
+  actor?: WikiActorContext | null;
+}): Promise<{ operations: WikiOperationRow[]; hasMore: boolean }> {
+  const wikiId = normalizeWikiId(input.wikiId);
+  const space = await resolveSpace(ctx, {
+    companyId: input.companyId,
+    wikiId,
+    spaceSlug: input.spaceSlug,
+    actor: input.actor,
+  });
+  const limit = normalizeLimit(input.limit, 50, 500);
+  const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset > 0
+    ? Math.floor(input.offset)
+    : 0;
+  const trackedIds = stringArrayField(input.operationIds).slice(0, 100);
+
+  const actorFilters: string[] = [];
+  const baseParams: unknown[] = [input.companyId, wikiId, space.id];
+  if (input.actor?.type === "user") {
+    if (!input.actor.userId) return { operations: [], hasMore: false };
+    baseParams.push(input.actor.userId);
+    const userParam = baseParams.length;
+    if (space.accessScope === "personal" && space.ownerUserId === input.actor.userId) {
+      actorFilters.push(`(op.metadata->>'requestedByUserId' = $${userParam} OR op.metadata->>'requestedByUserId' IS NULL)`);
+    } else {
+      actorFilters.push(`op.metadata->>'requestedByUserId' = $${userParam}`);
+    }
+  } else if (input.actor?.type === "agent") {
+    if (!input.actor.agentId) return { operations: [], hasMore: false };
+    baseParams.push(input.actor.agentId);
+    actorFilters.push(`op.metadata->>'requestedByAgentId' = $${baseParams.length}`);
+  }
+  const actorSql = actorFilters.length ? ` AND ${actorFilters.join(" AND ")}` : "";
+
+  const selectColumns = `SELECT op.id, op.operation_type, op.status, op.hidden_issue_id, op.project_id,
+            op.run_ids, op.cost_cents, op.warnings, op.affected_pages, op.metadata,
+            op.created_at::text AS created_at, op.updated_at::text AS updated_at,
+            issue.identifier AS hidden_issue_identifier,
+            issue.title AS hidden_issue_title,
+            issue.status::text AS hidden_issue_status
+       FROM ${tableName(ctx.db.namespace, "wiki_operations")} op
+       LEFT JOIN public.issues issue ON issue.id = op.hidden_issue_id
+      WHERE op.company_id = $1 AND op.wiki_id = $2 AND op.space_id = $3
+        AND op.operation_type = 'query'${actorSql}`;
+
+  const pageParams = [...baseParams, limit + 1, offset];
+  const pageRows = await ctx.db.query<RawOperationRow>(
+    `${selectColumns}
+      ORDER BY op.created_at DESC
+      LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`,
+    pageParams,
+  );
+  const hasMore = pageRows.length > limit;
+  const boundedPageRows = hasMore ? pageRows.slice(0, limit) : pageRows;
+
+  const byId = new Map<string, RawOperationRow>();
+  for (const row of boundedPageRows) byId.set(row.id, row);
+
+  // Always include active (queued/running) queries and explicitly tracked IDs
+  // even when more than `limit` newer operations exist in the space.
+  const recoveryPredicates = [`op.status IN ('queued', 'running')`];
+  const recoveryParams = [...baseParams];
+  if (trackedIds.length > 0) {
+    recoveryParams.push(trackedIds);
+    recoveryPredicates.push(`op.id = ANY($${recoveryParams.length}::uuid[])`);
+  }
+  const recoveryRows = await ctx.db.query<RawOperationRow>(
+    `${selectColumns}
+      AND (${recoveryPredicates.join(" OR ")})
+      ORDER BY op.created_at DESC`,
+    recoveryParams,
+  );
+  for (const row of recoveryRows) {
+    if (!byId.has(row.id)) byId.set(row.id, row);
+  }
+
+  // Defense-in-depth JS filter (also guards in-memory test DB mocks that ignore SQL WHERE clauses).
+  const authorizedItems = [...byId.values()]
+    .map((row) => ({ row, metadata: jsonObject(row.metadata) }))
+    .filter(({ row, metadata }) =>
+      row.operation_type === "query" && canActorReadQueryOperation(space, metadata, input.actor),
+    );
+
+  const reconciled = await reconcilePendingQueryOperations(ctx, {
+    companyId: input.companyId,
+    rows: authorizedItems,
+  });
+
+  const ordered = reconciled.sort((a, b) => b.row.created_at.localeCompare(a.row.created_at));
+  return {
+    operations: ordered.map(({ row, metadata }) => mapOperationRow(row, sanitizeQueryHistoryMetadata(metadata))),
+    hasMore,
   };
 }

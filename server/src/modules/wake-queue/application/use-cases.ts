@@ -846,6 +846,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   issueExecutionAgentNameKey: string | null;
   activeExecutionRun: WakeAdmissionActiveExecutionRun;
   allowRunCoalescing?: boolean;
+  /** When false, reject instead of queueing a deferred wake behind a busy/incompatible run. */
+  allowDeferredExecution?: boolean;
   durableReceipt?: DurableWakeAdmissionReceipt;
   reason?: string | null;
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
@@ -923,21 +925,29 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       }));
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
+    const mustNotJoin = wakeMustNotJoinActiveRun(
+      input.activeExecutionRun.contextSnapshot,
+      input.contextSnapshot,
+      interactionReceipt,
+      input.activeExecutionRun.status,
+    );
     const decision = decideWakeAdmission({
-      allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
-        ? false : input.allowRunCoalescing,
+      allowRunCoalescing: mustNotJoin ? false : input.allowRunCoalescing,
       sameDurableActor,
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
-      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (shouldDeferFollowupWake &&
-        isSameExecutionAgent && input.activeExecutionRun.status === "running" && Boolean(input.wakeCommentId)),
+      availableActiveExecutionRunPresent:
+        availableActiveExecutionRun !== null ||
+        (input.allowDeferredExecution === false && (mustNotJoin || !isSameExecutionAgent || input.activeExecutionRun.status === "running")) ||
+        (shouldDeferFollowupWake &&
+          isSameExecutionAgent && input.activeExecutionRun.status === "running" && Boolean(input.wakeCommentId)),
     });
 
     if (decision.kind === "proceed") return { kind: "proceed" };
 
-    if (decision.kind === "coalesce") {
-      const target = availableActiveExecutionRun!;
+    if (decision.kind === "coalesce" && availableActiveExecutionRun) {
+      const target = availableActiveExecutionRun;
       const mergedContextSnapshot = deps.helpers.mergeCoalescedContextSnapshot(
         target.contextSnapshot,
         input.contextSnapshot,
@@ -963,6 +973,10 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         idempotencyKey: input.idempotencyKey,
       });
       if (run) return { kind: "coalesced", run };
+    }
+
+    if (input.allowDeferredExecution === false) {
+      return { kind: "busy_rejected" };
     }
 
     const existingDeferred =

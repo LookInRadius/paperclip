@@ -69,6 +69,47 @@ export function hasInteractionContinuationWakeContext(contextSnapshot: Record<st
   return INTERACTION_CONTINUATION_CONTEXT_KEYS.some((key) => readNonEmptyString(contextSnapshot[key]));
 }
 
+function readPluginSessionMessage(context: unknown): {
+  pluginKey: string;
+  sessionId: string;
+  text: string;
+} | null {
+  const parsed = parseObject(context);
+  const raw = parseObject(parsed.paperclipAgentMessage);
+  if (raw.source !== "plugin_session") return null;
+  const pluginKey = readNonEmptyString(raw.pluginKey);
+  const sessionId = readNonEmptyString(raw.sessionId);
+  const text = typeof raw.text === "string" ? raw.text : null;
+  if (!pluginKey || !sessionId || text === null) return null;
+  return { pluginKey, sessionId, text };
+}
+
+/**
+ * A plugin session wake carries an explicit initial prompt bound to one session.
+ * It may join a queued/retry run that has not started yet (merging its prompt
+ * before execution claims the row), or idempotently match an active run already
+ * carrying the exact same plugin session and prompt. It must never join another
+ * session's run, overwrite a different prompt, or attach to an already-running
+ * run that started without its prompt.
+ */
+export function pluginSessionWakeIncompatible(
+  activeRunContext: unknown,
+  wakeContext: Record<string, unknown>,
+  activeRunStatus?: string | null,
+): boolean {
+  const incoming = readPluginSessionMessage(wakeContext);
+  if (!incoming) return false;
+  const active = readPluginSessionMessage(activeRunContext);
+  if (active) {
+    return (
+      active.pluginKey !== incoming.pluginKey ||
+      active.sessionId !== incoming.sessionId ||
+      active.text !== incoming.text
+    );
+  }
+  return activeRunStatus === "running";
+}
+
 /**
  * Whether a wake must stay out of the active issue run. Each resolved card has
  * its own immutable decision and continuation, so it never merges with
@@ -80,13 +121,15 @@ export function wakeMustNotJoinActiveRun(
   activeRunContext: unknown,
   wakeContext: Record<string, unknown>,
   interactionReceipt: boolean,
+  activeRunStatus?: string | null,
 ): boolean {
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
-    wakeChatConversationsConflict(activeRunContext, wakeContext);
+    wakeChatConversationsConflict(activeRunContext, wakeContext) ||
+    pluginSessionWakeIncompatible(activeRunContext, wakeContext, activeRunStatus);
 }
 
 const WAKE_REASONS_KEY = "wakeReasons";

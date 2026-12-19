@@ -29,7 +29,7 @@ import {
   QUERY_PROMPT,
 } from "../src/templates.js";
 import { SettingsPage, SidebarLink, WikiPage, WikiRouteSidebar } from "../src/ui/index.js";
-import { applyQueryStreamEvent, reconcileQueryThread } from "../src/ui/app.js";
+import { applyQueryStreamEvent, reconcileQueryThread, resolveFileAnswerPayload } from "../src/ui/app.js";
 import plugin from "../src/worker.js";
 import { OPERATION_ORIGIN_KIND, type WikiSkillResource } from "../src/wiki.js";
 
@@ -3946,5 +3946,528 @@ Duplicate headings receive stable suffixes.
     expect(harness.dbExecutes.some((execute) => execute.sql.includes("wiki_operations"))).toBe(true);
     expect(harness.dbExecutes.some((execute) => execute.sql.includes("wiki_page_revisions"))).toBe(true);
     expect(harness.dbExecutes.some((execute) => execute.sql.includes("filed_outputs"))).toBe(true);
+  });
+
+  it("prevents duplicate final comments when the server already published the canonical response (A19-R02)", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    const commentCalls: Array<{ issueId: string; body: string }> = [];
+    const originalCreateComment = harness.ctx.issues.createComment.bind(harness.ctx.issues);
+    harness.ctx.issues.createComment = async (issueId, body, companyId) => {
+      commentCalls.push({ issueId, body });
+      return originalCreateComment(issueId, body, companyId);
+    };
+    await plugin.definition.setup(harness.ctx);
+
+    const result = await harness.performAction<{ sessionId: string; runId: string; issue: { id: string } }>(
+      "start-query",
+      { companyId: COMPANY_ID, question: "Avoid double comment?" },
+      { actor: { type: "user", userId: "user-a", companyId: COMPANY_ID } },
+    );
+
+    // Server already published comment #1 (`finalResponseCommentPublished: true`).
+    await originalCreateComment(result.issue.id, "Server canonical answer", COMPANY_ID);
+
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId,
+      seq: 1,
+      eventType: "done",
+      stream: "system",
+      message: "Server canonical answer",
+      payload: {
+        finalText: "Server canonical answer",
+        canonicalFinalResponse: true,
+        finalResponseCommentPublished: true,
+        finalResponseCommentId: "server-comment-1",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Plugin must NOT publish a second comment; total server + plugin comments === 1.
+    expect(commentCalls).toHaveLength(0);
+    const allIssueComments = await harness.ctx.issues.listComments(result.issue.id, COMPANY_ID);
+    expect(allIssueComments).toHaveLength(1);
+    expect(allIssueComments[0]?.body).toBe("Server canonical answer");
+  });
+
+  it("cleans up all state cleanly when sendMessage fails and recovers partial terminal failures idempotently (A19-R04)", async () => {
+    // 1. sendMessage failure settles wiki_operations, wiki_query_sessions, hidden issue, stream, and session.
+    const failHarness = createTestHarness({ manifest });
+    failHarness.seed({ agents: [wikiMaintainerAgent()] });
+    const closedSessions: string[] = [];
+    const originalClose = failHarness.ctx.agents.sessions.close.bind(failHarness.ctx.agents.sessions);
+    failHarness.ctx.agents.sessions.close = async (sessionId, companyId) => {
+      closedSessions.push(sessionId);
+      return originalClose(sessionId, companyId);
+    };
+    const streamEvents: Array<Record<string, unknown>> = [];
+    let closeCount = 0;
+    failHarness.ctx.streams.emit = (_ch, event) => { streamEvents.push(event as Record<string, unknown>); };
+    failHarness.ctx.streams.close = () => { closeCount += 1; };
+    failHarness.ctx.agents.sessions.sendMessage = async () => {
+      throw new Error("Budget hard stop exceeded");
+    };
+    await plugin.definition.setup(failHarness.ctx);
+
+    await expect(failHarness.performAction(
+      "start-query",
+      { companyId: COMPANY_ID, question: "Will fail sendMessage?" },
+      { actor: { type: "user", userId: "user-a", companyId: COMPANY_ID } },
+    )).rejects.toThrow("Budget hard stop exceeded");
+
+    expect(streamEvents.some((e) => e.type === "query.error" && e.message === "Budget hard stop exceeded")).toBe(true);
+    expect(closeCount).toBe(1);
+    expect(closedSessions).toHaveLength(1);
+    expect(failHarness.dbExecutes.some((e) => /UPDATE .*wiki_operations/.test(e.sql) && e.params?.[2] === "failed")).toBe(true);
+    expect(failHarness.dbExecutes.some((e) => /UPDATE .*wiki_query_sessions/.test(e.sql) && e.params?.[2] === "failed")).toBe(true);
+    const createdIssues = await failHarness.ctx.issues.list({ companyId: COMPANY_ID });
+    expect(createdIssues[0]?.status).toBe("blocked");
+
+    // 2. Partial terminal failure: `issues.update` fails on all immediate attempts,
+    //    records incomplete settlement, and `query-history` reconciliation finishes ONLY the missing step
+    //    without duplicating comments or run_ids.
+    const partialHarness = createTestHarness({ manifest });
+    partialHarness.seed({ agents: [wikiMaintainerAgent()] });
+    let commentCount = 0;
+    const origComment = partialHarness.ctx.issues.createComment.bind(partialHarness.ctx.issues);
+    partialHarness.ctx.issues.createComment = async (issueId, body, companyId) => {
+      commentCount += 1;
+      return origComment(issueId, body, companyId);
+    };
+    let failIssueUpdates = true;
+    let issueUpdateAttempts = 0;
+    const origUpdate = partialHarness.ctx.issues.update.bind(partialHarness.ctx.issues);
+    partialHarness.ctx.issues.update = async (issueId, patch, companyId) => {
+      if ((patch as Record<string, unknown>).status === "done") {
+        issueUpdateAttempts += 1;
+        if (failIssueUpdates) throw new Error("transient issue update failure");
+      }
+      return origUpdate(issueId, patch, companyId);
+    };
+    await plugin.definition.setup(partialHarness.ctx);
+
+    const started = await partialHarness.performAction<{
+      sessionId: string;
+      runId: string;
+      operationId: string;
+      issue: { id: string; identifier: string; title: string };
+    }>(
+      "start-query",
+      { companyId: COMPANY_ID, question: "Partial failure?" },
+      { actor: { type: "user", userId: "user-a", companyId: COMPANY_ID } },
+    );
+
+    partialHarness.simulateSessionEvent(started.sessionId, {
+      runId: started.runId,
+      seq: 1,
+      eventType: "done",
+      stream: "system",
+      message: "Settled answer",
+      payload: { finalText: "Settled answer", canonicalFinalResponse: true },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Retried 3 times, comment was written once and NOT duplicated across retries!
+    expect(issueUpdateAttempts).toBe(3);
+    expect(commentCount).toBe(1);
+    const opMetaUpdate = partialHarness.dbExecutes.find(
+      (e) => /UPDATE .*wiki_operations/.test(e.sql) && e.params?.[1] === started.operationId && e.params?.[2] === "done",
+    );
+    const persistedMeta = JSON.parse(String(opMetaUpdate?.params?.[6] ?? "{}"));
+    expect(persistedMeta.settlement).toMatchObject({
+      operationDone: true,
+      sessionDone: true,
+      commentDone: true,
+      issueDone: false,
+    });
+
+    // Now the transient outage clears; calling `query-history` reconciles ONLY `issueDone` without re-posting the comment!
+    failIssueUpdates = false;
+    const origQuery = partialHarness.ctx.db.query.bind(partialHarness.ctx.db);
+    partialHarness.ctx.db.query = async <T,>(sql: string, params?: unknown[]) => {
+      if (sql.includes("wiki_operations")) {
+        return [{
+          id: started.operationId,
+          operation_type: "query",
+          status: "done",
+          hidden_issue_id: started.issue.id,
+          hidden_issue_identifier: started.issue.identifier,
+          hidden_issue_title: started.issue.title,
+          hidden_issue_status: "todo",
+          project_id: null,
+          run_ids: [started.runId],
+          cost_cents: 0,
+          warnings: [],
+          affected_pages: [],
+          metadata: { ...persistedMeta, requestedByUserId: "user-a", question: "Partial failure?" },
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }] as T[];
+      }
+      return origQuery<T>(sql, params);
+    };
+
+    const history = await partialHarness.getData<{ operations: Array<{ id: string; status: string; metadata: Record<string, unknown> }> }>(
+      "query-history",
+      { companyId: COMPANY_ID },
+      { actor: { type: "user", userId: "user-a", companyId: COMPANY_ID } },
+    );
+    expect(history.operations).toHaveLength(1);
+    expect(history.operations[0]?.metadata.settlement).toBeUndefined();
+    expect(commentCount).toBe(1);
+    const repairedIssue = await partialHarness.ctx.issues.get(started.issue.id, COMPANY_ID);
+    expect(repairedIssue?.status).toBe("done");
+  });
+
+  it("keeps streamed and reconciled canonical delivery identical without premature raw-chunk fallback and adopts late canonical publication (A19-R05)", async () => {
+    // 1. Canonical empty answer must clear raw streamed chunks in BOTH applyQueryStreamEvent and reconcileQueryThread.
+    const runningThread = [{
+      id: "q-1",
+      prompt: "Canonical empty?",
+      operationId: "op-empty",
+      querySessionId: "op-empty",
+      hiddenIssueIdentifier: "WIKI-50",
+      channel: "llm-wiki:query:op-empty",
+      status: "running" as const,
+      createdAt: "2026-12-19T11:00:00.000Z",
+      answer: "raw streamed reasoning chunk",
+    }];
+
+    const streamedEmpty = applyQueryStreamEvent(runningThread, {
+      type: "query.done",
+      operationId: "op-empty",
+      answer: "",
+      canonicalFinalResponse: true,
+    });
+    const reconciledEmpty = reconcileQueryThread(runningThread, [{
+      id: "op-empty",
+      operationType: "query",
+      status: "done",
+      hiddenIssueId: "issue-empty",
+      hiddenIssueIdentifier: "WIKI-50",
+      hiddenIssueTitle: "Canonical empty?",
+      hiddenIssueStatus: "done",
+      projectId: null,
+      runIds: ["run-empty"],
+      costCents: 0,
+      warnings: [],
+      affectedPages: [],
+      metadata: { question: "Canonical empty?", answer: "", canonicalFinalResponse: true },
+      createdAt: "2026-12-19T11:00:00.000Z",
+      updatedAt: "2026-12-19T11:00:05.000Z",
+    }]);
+
+    expect(streamedEmpty[0]?.status).toBe("done");
+    expect(streamedEmpty[0]?.answer).toBe("");
+    expect(reconciledEmpty[0]?.status).toBe("done");
+    expect(reconciledEmpty[0]?.answer).toBe("");
+    expect(reconciledEmpty[0]?.canonicalFinalResponse).toBe(true);
+
+    // 2. Late canonical publication upgrades an entry that initially hit finalResponsePending.
+    const pendingThread = applyQueryStreamEvent(runningThread, {
+      type: "query.error",
+      operationId: "op-empty",
+      message: "Run succeeded but its final response was not published",
+      finalResponsePending: true,
+    });
+    expect(pendingThread[0]).toMatchObject({
+      status: "error",
+      answer: "",
+      finalResponsePending: true,
+    });
+
+    const afterLatePublication = reconcileQueryThread(pendingThread, [{
+      id: "op-empty",
+      operationType: "query",
+      status: "done",
+      hiddenIssueId: "issue-empty",
+      hiddenIssueIdentifier: "WIKI-50",
+      hiddenIssueTitle: "Canonical empty?",
+      hiddenIssueStatus: "done",
+      projectId: null,
+      runIds: ["run-empty"],
+      costCents: 0,
+      warnings: [],
+      affectedPages: [],
+      metadata: {
+        question: "Canonical empty?",
+        answer: "Late published canonical answer",
+        canonicalFinalResponse: true,
+      },
+      createdAt: "2026-12-19T11:00:00.000Z",
+      updatedAt: "2026-12-19T11:00:20.000Z",
+    }]);
+    expect(afterLatePublication[0]).toMatchObject({
+      status: "done",
+      answer: "Late published canonical answer",
+      canonicalFinalResponse: true,
+    });
+    expect(afterLatePublication[0]?.errorMessage).toBeUndefined();
+    expect(afterLatePublication[0]?.finalResponsePending).toBeUndefined();
+  });
+
+  it("enforces user/space isolation, redacts Q&A from operations list, recovers beyond 50 operations, and isolates concurrent Accept & file (A19-R06)", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    await plugin.definition.setup(harness.ctx);
+
+    const userA = { actor: { type: "user" as const, userId: "user-a", companyId: COMPANY_ID } };
+    const userB = { actor: { type: "user" as const, userId: "user-b", companyId: COMPANY_ID } };
+    const userMember = { actor: { type: "user" as const, userId: "user-member", companyId: COMPANY_ID } };
+
+    // 1. Personal and team space creation & strict isolation.
+    const personal = await harness.performAction<{ space: { id: string; slug: string; ownerUserId: string | null } }>(
+      "create-space",
+      { companyId: COMPANY_ID, displayName: "Alice Personal", accessScope: "personal" },
+      userA,
+    );
+    expect(personal.space.ownerUserId).toBe("user-a");
+
+    const team = await harness.performAction<{ space: { id: string; slug: string; teamKey: string | null; ownerUserId: string | null } }>(
+      "create-space",
+      {
+        companyId: COMPANY_ID,
+        displayName: "Platform Team",
+        accessScope: "team",
+        teamKey: "platform",
+        settings: { memberUserIds: ["user-member"] },
+      },
+      userA,
+    );
+    expect(team.space.ownerUserId).toBe("user-a");
+    expect(team.space.teamKey).toBe("platform");
+
+    // Seed space rows + >50 query operations (including user-a's op #60 outside latest 50 and user-b's op).
+    const allSpaceRows = [
+      {
+        id: "00000000-0000-4000-8000-000000000001",
+        company_id: COMPANY_ID, wiki_id: "default", slug: "default", display_name: "default",
+        space_type: "local_folder", folder_mode: "managed_subfolder", root_folder_key: "wiki-root",
+        path_prefix: null, configured_root_path: null, access_scope: "shared",
+        owner_user_id: null, owner_agent_id: null, team_key: null, settings: {}, status: "active",
+        created_at: null, updated_at: null,
+      },
+      {
+        id: personal.space.id,
+        company_id: COMPANY_ID, wiki_id: "default", slug: personal.space.slug, display_name: "Alice Personal",
+        space_type: "local_folder", folder_mode: "managed_subfolder", root_folder_key: "wiki-root",
+        path_prefix: `spaces/${personal.space.slug}`, configured_root_path: null, access_scope: "personal",
+        owner_user_id: "user-a", owner_agent_id: null, team_key: null, settings: {}, status: "active",
+        created_at: null, updated_at: null,
+      },
+      {
+        id: team.space.id,
+        company_id: COMPANY_ID, wiki_id: "default", slug: team.space.slug, display_name: "Platform Team",
+        space_type: "local_folder", folder_mode: "managed_subfolder", root_folder_key: "wiki-root",
+        path_prefix: `spaces/${team.space.slug}`, configured_root_path: null, access_scope: "team",
+        owner_user_id: "user-a", owner_agent_id: null, team_key: "platform",
+        settings: { memberUserIds: ["user-member", "user-a"] }, status: "active",
+        created_at: null, updated_at: null,
+      },
+    ];
+
+    const oldestOpId = "60000000-0000-4000-8000-000000000060";
+    const userBOpId = "60000000-0000-4000-8000-000000000099";
+    const sixtyOps = Array.from({ length: 55 }, (_, i) => {
+      const idx = 55 - i;
+      return {
+        id: `60000000-0000-4000-8000-${String(idx).padStart(12, "0")}`,
+        operation_type: "query",
+        status: "done",
+        hidden_issue_id: null,
+        hidden_issue_identifier: `WIKI-${idx}`,
+        hidden_issue_title: `Query ${idx}`,
+        hidden_issue_status: "done",
+        project_id: null,
+        run_ids: [],
+        cost_cents: 0,
+        warnings: [],
+        affected_pages: [],
+        metadata: {
+          question: `Secret question #${idx}`,
+          answer: `Confidential full answer #${idx}`,
+          requestedByUserId: "user-a",
+          canonicalFinalResponse: true,
+        },
+        created_at: new Date(Date.UTC(2026, 11, 19, 10, 0, idx)).toISOString(),
+        updated_at: new Date(Date.UTC(2026, 11, 19, 10, 0, idx)).toISOString(),
+      };
+    });
+    const oldestTrackedOp = {
+      id: oldestOpId,
+      operation_type: "query",
+      status: "done",
+      hidden_issue_id: null,
+      hidden_issue_identifier: "WIKI-OLD",
+      hidden_issue_title: "Oldest tracked query",
+      hidden_issue_status: "done",
+      project_id: null,
+      run_ids: [],
+      cost_cents: 0,
+      warnings: [],
+      affected_pages: [],
+      metadata: {
+        question: "Old question outside last 50",
+        answer: "Recovered answer outside last 50",
+        requestedByUserId: "user-a",
+        canonicalFinalResponse: true,
+      },
+      created_at: "2026-12-19T09:00:00.000Z",
+      updated_at: "2026-12-19T09:00:10.000Z",
+    };
+    const userBOp = {
+      id: userBOpId,
+      operation_type: "query",
+      status: "done",
+      hidden_issue_id: null,
+      hidden_issue_identifier: "WIKI-B",
+      hidden_issue_title: "Bob's query",
+      hidden_issue_status: "done",
+      project_id: null,
+      run_ids: [],
+      cost_cents: 0,
+      warnings: [],
+      affected_pages: [],
+      metadata: {
+        question: "Bob's private question",
+        answer: "Bob's private answer",
+        requestedByUserId: "user-b",
+        canonicalFinalResponse: true,
+      },
+      created_at: "2026-12-19T10:59:00.000Z",
+      updated_at: "2026-12-19T10:59:05.000Z",
+    };
+    const allOps = [userBOp, ...sixtyOps, oldestTrackedOp];
+
+    const origQuery = harness.ctx.db.query.bind(harness.ctx.db);
+    harness.ctx.db.query = async <T,>(sql: string, params?: unknown[]) => {
+      if (sql.includes("wiki_spaces")) {
+        if (sql.includes("AND slug = 'default'")) return [allSpaceRows[0]] as T[];
+        if (sql.includes("slug = $3")) {
+          return allSpaceRows.filter((s) => s.slug === params?.[2]) as T[];
+        }
+        return allSpaceRows as T[];
+      }
+      if (sql.includes("wiki_operations")) {
+        // Simulate real LIMIT/OFFSET and tracked-ID recovery queries.
+        if (sql.includes("ANY($")) {
+          const trackedParam = params?.find((p) => Array.isArray(p)) as string[] | undefined;
+          return allOps.filter((op) =>
+            (trackedParam?.includes(op.id)) || op.status === "queued" || op.status === "running",
+          ) as T[];
+        }
+        if (sql.includes("op.id = $2")) {
+          return allOps.filter((op) => op.id === params?.[1]).map((op) => ({
+            id: op.id,
+            space_id: allSpaceRows[0]!.id,
+            metadata: op.metadata,
+          })) as T[];
+        }
+        if (sql.includes("LIMIT")) {
+          const limitVal = Number(params?.[params.length - 2] ?? 50);
+          const offsetVal = Number(params?.[params.length - 1] ?? 0);
+          return allOps.slice(offsetVal, offsetVal + limitVal) as T[];
+        }
+        return allOps as T[];
+      }
+      return origQuery<T>(sql, params);
+    };
+
+    // Space list isolation:
+    const spacesA = await harness.getData<{ spaces: Array<{ slug: string }> }>("spaces", { companyId: COMPANY_ID }, userA);
+    const spacesMember = await harness.getData<{ spaces: Array<{ slug: string }> }>("spaces", { companyId: COMPANY_ID }, userMember);
+    const spacesB = await harness.getData<{ spaces: Array<{ slug: string }> }>("spaces", { companyId: COMPANY_ID }, userB);
+    expect(spacesA.spaces.map((s) => s.slug)).toEqual(["default", personal.space.slug, team.space.slug]);
+    expect(spacesMember.spaces.map((s) => s.slug)).toEqual(["default", team.space.slug]);
+    expect(spacesB.spaces.map((s) => s.slug)).toEqual(["default"]);
+
+    // Direct access denial for personal and team spaces:
+    await expect(harness.getData("operations", { companyId: COMPANY_ID, spaceSlug: personal.space.slug }, userB))
+      .rejects.toThrow(/Access denied to personal/i);
+    await expect(harness.getData("query-history", { companyId: COMPANY_ID, spaceSlug: team.space.slug }, userB))
+      .rejects.toThrow(/Access denied to team/i);
+    await expect(harness.performAction("start-query", { companyId: COMPANY_ID, spaceSlug: personal.space.slug, question: "spy" }, userB))
+      .rejects.toThrow(/Access denied to personal/i);
+
+    // 2. Generic `operations` list must NEVER leak saved questions or full answers!
+    const publicOps = await harness.getData<{ operations: Array<{ metadata: Record<string, unknown> }> }>(
+      "operations",
+      { companyId: COMPANY_ID, operationType: "query" },
+      userB,
+    );
+    expect(publicOps.operations.length).toBeGreaterThan(0);
+    for (const op of publicOps.operations) {
+      expect(op.metadata.question).toBeUndefined();
+      expect(op.metadata.answer).toBeUndefined();
+      expect(op.metadata.errorMessage).toBeUndefined();
+    }
+
+    // 3. `query-history` isolates users in a shared space AND recovers tracked operations outside latest 50!
+    const historyA = await harness.getData<{ operations: Array<{ id: string; metadata: Record<string, unknown> }>; hasMore: boolean }>(
+      "query-history",
+      { companyId: COMPANY_ID, operationIds: [oldestOpId] },
+      userA,
+    );
+    expect(historyA.hasMore).toBe(true);
+    expect(historyA.operations.some((op) => op.id === userBOpId)).toBe(false);
+    const recoveredOld = historyA.operations.find((op) => op.id === oldestOpId);
+    expect(recoveredOld?.metadata).toMatchObject({
+      question: "Old question outside last 50",
+      answer: "Recovered answer outside last 50",
+    });
+
+    const historyB = await harness.getData<{ operations: Array<{ id: string; metadata: Record<string, unknown> }> }>(
+      "query-history",
+      { companyId: COMPANY_ID, operationIds: [oldestOpId] },
+      userB,
+    );
+    expect(historyB.operations.map((op) => op.id)).toEqual([userBOpId]);
+
+    // 4. `Accept & file` isolation for concurrent queries A & B (UI payload + backend ownership):
+    const entryA = {
+      id: "q-a",
+      prompt: "Question A",
+      operationId: "op-a",
+      querySessionId: "op-a",
+      hiddenIssueIdentifier: "WIKI-A",
+      channel: "llm-wiki:query:op-a",
+      status: "done" as const,
+      createdAt: "2026-12-19T11:00:00.000Z",
+      answer: "Canonical answer A",
+      canonicalFinalResponse: true,
+    };
+    const entryB = {
+      id: "q-b",
+      prompt: "Question B",
+      operationId: "op-b",
+      querySessionId: "op-b",
+      hiddenIssueIdentifier: "WIKI-B",
+      channel: "llm-wiki:query:op-b",
+      status: "done" as const,
+      createdAt: "2026-12-19T11:00:01.000Z",
+      answer: "Canonical answer B",
+      canonicalFinalResponse: true,
+    };
+    const perEntryPaths = { "q-a": "wiki/concepts/a.md", "q-b": "wiki/concepts/b.md" };
+    expect(resolveFileAnswerPayload(entryA, perEntryPaths)).toEqual({
+      path: "wiki/concepts/a.md",
+      question: "Question A",
+      answer: "Canonical answer A",
+      querySessionId: "op-a",
+    });
+    expect(resolveFileAnswerPayload(entryB, perEntryPaths)).toEqual({
+      path: "wiki/concepts/b.md",
+      question: "Question B",
+      answer: "Canonical answer B",
+      querySessionId: "op-b",
+    });
+
+    // User B cannot file User A's query session as a page!
+    await expect(harness.performAction("file-as-page", {
+      companyId: COMPANY_ID,
+      querySessionId: oldestOpId,
+      path: "wiki/concepts/stolen.md",
+      answer: "hijack",
+    }, userB)).rejects.toThrow(/Access denied to another user's query session/i);
   });
 });

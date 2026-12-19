@@ -6,8 +6,8 @@ export const NATIVE_PRESENTATION_WAIT_MS = 30_000;
 const POLL_INTERVAL_MS = 250;
 
 export type CanonicalFinalResponse =
-  | { kind: "text"; text: string | null }
-  | { kind: "not_native" }
+  | { kind: "text"; text: string | null; commentPublished: boolean; commentId: string | null }
+  | { kind: "not_native"; commentPublished: boolean; commentId: string | null }
   | { kind: "pending" }
   | { kind: "failed" };
 
@@ -61,19 +61,31 @@ export async function readCanonicalFinalResponse(
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
       runtimeMode: heartbeatRuns.runtimeMode, nativePhase: heartbeatRuns.nativePhase, resultJson: heartbeatRuns.resultJson,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-    if (!run || run.runtimeMode !== "native") return { kind: "not_native" };
+    if (!run || run.runtimeMode !== "native") {
+      const legacyDecision = record(record(run?.resultJson).presentationDecision);
+      const legacyCommentId = typeof legacyDecision.commentId === "string" ? legacyDecision.commentId : null;
+      const legacyPublished = Boolean(
+        legacyCommentId &&
+        ["create", "reuse"].includes(String(legacyDecision.commentAction)),
+      );
+      return { kind: "not_native", commentPublished: legacyPublished, commentId: legacyPublished ? legacyCommentId : null };
+    }
     if (nativePresentationDecided(run)) {
       const result = record(run.resultJson);
-      if (run.status !== "succeeded") return { kind: "text", text: null };
+      if (run.status !== "succeeded") return { kind: "text", text: null, commentPublished: false, commentId: null };
       if (record(result.responsePublication).state === "failed") return { kind: "failed" };
       const decision = record(result.presentationDecision);
-      if (decision.commentAction === "none") return { kind: "text", text: null };
+      if (decision.commentAction === "none") return { kind: "text", text: null, commentPublished: false, commentId: null };
       if (typeof decision.commentId === "string") {
         const [comment] = await db.select({ body: issueComments.body }).from(issueComments)
           .where(and(eq(issueComments.id, decision.commentId), eq(issueComments.companyId, input.companyId)));
-        if (comment?.body?.trim()) return { kind: "text", text: comment.body };
+        const published = ["create", "reuse"].includes(String(decision.commentAction));
+        if (comment?.body?.trim()) {
+          return { kind: "text", text: comment.body, commentPublished: published, commentId: decision.commentId };
+        }
+        return { kind: "text", text: buildHeartbeatRunIssueComment(result), commentPublished: published, commentId: decision.commentId };
       }
-      return { kind: "text", text: buildHeartbeatRunIssueComment(result) };
+      return { kind: "text", text: buildHeartbeatRunIssueComment(result), commentPublished: false, commentId: null };
     }
     if (Date.now() >= deadline) return { kind: "pending" };
     await sleep(pollMs);

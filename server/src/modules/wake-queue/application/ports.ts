@@ -391,7 +391,8 @@ export type WakeAdmissionHeartbeatHelpers = {
 export type AdmitWakeBehindIssueExecutionResult =
   | { kind: "proceed" }
   | { kind: "coalesced"; run: Record<string, unknown> }
-  | { kind: "deferred" };
+  | { kind: "deferred" }
+  | { kind: "busy_rejected" };
 
 /** Read-only admission lookups bound to the issue admission transaction. */
 export interface WakeAdmissionReader {

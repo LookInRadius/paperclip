@@ -548,6 +548,14 @@ const manifest: PaperclipPluginManifestV1 = {
       companyResolution: { from: "query", key: "companyId" }
     },
     {
+      routeKey: "query-history",
+      method: "GET",
+      path: "/query-sessions",
+      auth: "board",
+      capability: "api.routes.register",
+      companyResolution: { from: "query", key: "companyId" }
+    },
+    {
       routeKey: "start-query",
       method: "POST",
       path: "/query-sessions",

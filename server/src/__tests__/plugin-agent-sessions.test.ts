@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { publishLiveEvent } from "../services/live-events.js";
-import { heartbeatRuns, issueComments, issues as issuesTable } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRuns, issueComments, issues as issuesTable } from "@paperclipai/db";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { readCanonicalFinalResponse } from "../services/plugin-session-final-response.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -415,6 +415,8 @@ describe("plugin agent sessions", () => {
         payload: expect.objectContaining({
           finalText: "Canonical committed answer",
           canonicalFinalResponse: true,
+          finalResponseCommentPublished: true,
+          finalResponseCommentId: "comment-1",
         }),
       });
     } finally { services.dispose(); }
@@ -506,6 +508,7 @@ describe("plugin agent sessions", () => {
       mockGetIssueById.mockResolvedValue(validIssue);
       await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "q", issueId: "issue-1" });
       expect(mockWakeup).toHaveBeenCalledWith("agent-1", expect.objectContaining({
+        allowDeferredExecution: false,
         payload: { prompt: "q", issueId: "issue-1" },
         contextSnapshot: expect.objectContaining({ issueId: "issue-1", taskId: "issue-1" }),
       }));
@@ -533,5 +536,94 @@ describe("plugin agent sessions", () => {
         expect(mockWakeup).not.toHaveBeenCalled();
       }
     } finally { services.dispose(); }
+  });
+
+  it("initializes timeoutTimer and subscription entry before awaiting DB reconciliation so instant terminal events clean up safely (A19-R03)", async () => {
+    const session = { id: "session-1", companyId: "company-1", agentId: "agent-1", taskKey: "plugin:paperclip.gateway:session:session-1" };
+    mockWakeup.mockReset().mockResolvedValue({ id: "run-instant-1" });
+    const notifyWorker = vi.fn();
+
+    let releaseReconcileSelect!: (rows: unknown[]) => void;
+    let reconcileStarted!: () => void;
+    const reconcileStartedPromise = new Promise<void>((resolve) => {
+      reconcileStarted = resolve;
+    });
+
+    const makeQuery = (resolvePromise: () => Promise<unknown[]>) => {
+      const q: Record<string, unknown> = {
+        where: () => q,
+        orderBy: () => q,
+        limit: () => q,
+        then: (resolve: (rows: unknown[]) => unknown, reject?: (err: unknown) => unknown) =>
+          resolvePromise().then(resolve, reject),
+      };
+      return q;
+    };
+
+    let reconcilePaused = false;
+    const db = {
+      select: vi.fn().mockImplementation(() => ({
+        from: vi.fn().mockImplementation((table: unknown) => {
+          if (table === agentTaskSessions) return makeQuery(() => Promise.resolve([session]));
+          if (table === heartbeatRuns && !reconcilePaused) {
+            reconcilePaused = true;
+            return makeQuery(() => {
+              reconcileStarted();
+              return new Promise<unknown[]>((resolve) => {
+                releaseReconcileSelect = resolve;
+              });
+            });
+          }
+          return makeQuery(() => Promise.resolve([]));
+        }),
+      })),
+    };
+
+    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
+    try {
+      const sendPromise = services.agentSessions.sendMessage({
+        sessionId: session.id,
+        companyId: session.companyId,
+        prompt: "instant failure",
+      });
+
+      // Wait until sendMessage has registered the subscription and is suspended
+      // inside `await db.select().from(heartbeatRuns)...`.
+      await reconcileStartedPromise;
+
+      // Publish a terminal failure event BEFORE the DB reconciliation query resolves.
+      // Previously this triggered cleanup() before `timeoutTimer` / `entry` were initialized (TDZ ReferenceError).
+      publishLiveEvent({
+        companyId: session.companyId,
+        type: "heartbeat.run.status",
+        payload: { runId: "run-instant-1", status: "failed", error: "instant crash" },
+      });
+
+      await vi.waitFor(() => expect(notifyWorker).toHaveBeenCalledOnce(), { timeout: 2_000 });
+      expect(notifyWorker.mock.calls[0][1]).toMatchObject({
+        sessionId: session.id,
+        runId: "run-instant-1",
+        eventType: "error",
+        message: "Run failed: instant crash",
+      });
+
+      // Now resolve the DB reconciliation query with the same terminal row:
+      // must complete sendMessage cleanly and must NOT deliver a duplicate event or leak a timer.
+      releaseReconcileSelect([{
+        id: "run-instant-1",
+        agentId: "agent-1",
+        companyId: "company-1",
+        status: "failed",
+        error: "instant crash",
+        contextSnapshot: {},
+        resultJson: {},
+      }]);
+
+      await expect(sendPromise).resolves.toEqual({ runId: "run-instant-1" });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(notifyWorker).toHaveBeenCalledOnce();
+    } finally {
+      services.dispose();
+    }
   });
 });

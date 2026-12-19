@@ -845,6 +845,8 @@ export interface WakeupOptions {
   };
   /** Keep causally distinct external chat continuations out of an existing run. */
   allowRunCoalescing?: boolean;
+  /** When false, reject with conflict instead of queueing a deferred wake behind a busy/incompatible run. */
+  allowDeferredExecution?: boolean;
   /** Durable deferred wake request already saved with the triggering domain write. */
   executionWaitRequestId?: string;
 }
@@ -1926,6 +1928,19 @@ export function mergeCoalescedContextSnapshot(
     merged.wakeReason = existing.wakeReason;
     if (existing[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] === true) {
       merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
+    }
+  }
+  // When a non-session wake (for example assigned-work recovery) coalesces into
+  // a live plugin-session run, keep the session's initial prompt and taskKey.
+  const existingAgentMessage = parseObject(existing[PAPERCLIP_AGENT_MESSAGE_KEY]);
+  const incomingAgentMessage = parseObject(incoming[PAPERCLIP_AGENT_MESSAGE_KEY]);
+  if (
+    existingAgentMessage.source === "plugin_session" &&
+    incomingAgentMessage.source !== "plugin_session"
+  ) {
+    merged[PAPERCLIP_AGENT_MESSAGE_KEY] = existing[PAPERCLIP_AGENT_MESSAGE_KEY];
+    if (readNonEmptyString(existing.taskKey)) {
+      merged.taskKey = existing.taskKey;
     }
   }
   if (

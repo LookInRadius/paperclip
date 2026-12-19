@@ -4999,6 +4999,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               allowRunCoalescing: isConversation(issue) ? false : opts.allowRunCoalescing,
+              allowDeferredExecution: opts.allowDeferredExecution,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,
@@ -5027,6 +5028,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (admission.kind === "deferred") {
               return { kind: "deferred" as const, admitted: true };
+            }
+            if (admission.kind === "busy_rejected") {
+              throw conflict(
+                "Issue already has an active run that cannot accept this plugin session message",
+                {
+                  code: "issue_active_run_conflict",
+                  issueId: issue.id,
+                  activeRunId: activeExecutionRun.id,
+                },
+              );
             }
             // admission.kind === "proceed": no active run absorbed this wake,
             // so fall through to the ordinary queue path below.

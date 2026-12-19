@@ -1407,4 +1407,78 @@ describe("admitWakeBehindIssueExecution", () => {
     expect(writer.mergeIntoExistingDeferredWake).not.toHaveBeenCalled();
     expect(writer.insertNewDeferredWake).not.toHaveBeenCalled();
   });
+
+  it("rejects as busy_rejected without inserting a deferred wake when allowDeferredExecution is false and the active run is incompatible (A19-R01)", async () => {
+    const writer = createFakeAdmissionWriter();
+    const reader = createFakeAdmissionReader();
+    const helpers = createFakeAdmissionHelpers();
+    const admit = createAdmitWakeBehindIssueExecution({ reader, writer, helpers });
+
+    const result = await admit(
+      admissionInput({
+        allowDeferredExecution: false,
+        activeExecutionRun: {
+          ...ACTIVE_EXECUTION_RUN,
+          id: "active-run-1",
+          status: "running",
+          contextSnapshot: { issueId: "issue-1", wakeReason: "issue_assigned" },
+        },
+        contextSnapshot: {
+          issueId: "issue-1",
+          paperclipAgentMessage: {
+            source: "plugin_session",
+            pluginKey: "paperclip.llm-wiki",
+            sessionId: "sess-1",
+            text: "Question 1",
+          },
+        },
+      }),
+    );
+
+    expect(result).toEqual({ kind: "busy_rejected" });
+    expect(writer.coalesceIntoActiveExecutionRun).not.toHaveBeenCalled();
+    expect(writer.mergeIntoExistingDeferredWake).not.toHaveBeenCalled();
+    expect(writer.insertNewDeferredWake).not.toHaveBeenCalled();
+  });
+
+  it("rejects as busy_rejected when allowDeferredExecution is false and another process holds a non-local running run (A19-R01)", async () => {
+    const writer = createFakeAdmissionWriter();
+    const reader = createFakeAdmissionReader();
+    const helpers = createFakeAdmissionHelpers();
+    const admit = createAdmitWakeBehindIssueExecution({ reader, writer, helpers });
+
+    const result = await admit(
+      admissionInput({
+        allowDeferredExecution: false,
+        activeExecutionRun: {
+          ...ACTIVE_EXECUTION_RUN,
+          id: "remote-run-1",
+          status: "running",
+          contextSnapshot: {
+            issueId: "issue-1",
+            paperclipAgentMessage: {
+              source: "plugin_session",
+              pluginKey: "paperclip.llm-wiki",
+              sessionId: "sess-other",
+              text: "Other question",
+            },
+          },
+        },
+        liveRunExecutions: { has: () => false },
+        contextSnapshot: {
+          issueId: "issue-1",
+          paperclipAgentMessage: {
+            source: "plugin_session",
+            pluginKey: "paperclip.llm-wiki",
+            sessionId: "sess-1",
+            text: "Question 1",
+          },
+        },
+      }),
+    );
+
+    expect(result).toEqual({ kind: "busy_rejected" });
+    expect(writer.coalesceIntoActiveExecutionRun).not.toHaveBeenCalled();
+    expect(writer.insertNewDeferredWake).not.toHaveBeenCalled();
+  });
 });

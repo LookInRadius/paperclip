@@ -36,8 +36,10 @@ import {
   listWikiAgentOptions,
   listWikiProjectOptions,
   listOperations,
+  listQueryHistory,
   listPages,
   listSources,
+  type WikiActorContext,
   readCompanyIdFromParams,
   readTemplate,
   readWikiPage,
@@ -63,6 +65,41 @@ import {
 
 function stringField(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function stringArrayParam(value: unknown): string[] | null {
+  if (Array.isArray(value)) {
+    const items = value.map(stringField).filter((item): item is string => Boolean(item));
+    return items.length > 0 ? items : null;
+  }
+  const single = stringField(value);
+  if (!single) return null;
+  const items = single.split(",").map((part) => part.trim()).filter(Boolean);
+  return items.length > 0 ? items : null;
+}
+
+function wikiActorFromContext(
+  context?: { actor?: { type?: string; userId?: string | null; agentId?: string | null } } | null,
+): WikiActorContext {
+  const actor = context?.actor;
+  if (actor?.type === "user") {
+    return { type: "user", userId: stringField(actor.userId), agentId: null };
+  }
+  if (actor?.type === "agent") {
+    return { type: "agent", userId: null, agentId: stringField(actor.agentId) };
+  }
+  return { type: "system", userId: null, agentId: null };
+}
+
+function wikiActorFromApiRequest(input: PluginApiRequestInput): WikiActorContext {
+  const actor = input.actor;
+  if (actor?.actorType === "user") {
+    return { type: "user", userId: stringField(actor.userId ?? actor.actorId), agentId: null };
+  }
+  if (actor?.actorType === "agent") {
+    return { type: "agent", userId: null, agentId: stringField(actor.agentId ?? actor.actorId) };
+  }
+  return { type: "system", userId: null, agentId: null };
 }
 
 function routineKeyField(value: unknown): (typeof WIKI_MAINTENANCE_ROUTINE_KEYS)[number] {
@@ -222,22 +259,24 @@ const plugin = definePlugin({
       });
     });
 
-    ctx.data.register("spaces", async (params) => {
+    ctx.data.register("spaces", async (params, context) => {
       return listSpaces(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
+        actor: wikiActorFromContext(context),
       });
     });
 
-    ctx.data.register("space", async (params) => {
+    ctx.data.register("space", async (params, context) => {
       return spaceFolderStatus(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
         spaceSlug: stringField(params.spaceSlug),
+        actor: wikiActorFromContext(context),
       });
     });
 
-    ctx.actions.register("create-space", async (params) => {
+    ctx.actions.register("create-space", async (params, context) => {
       return createSpace(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
@@ -245,11 +284,13 @@ const plugin = definePlugin({
         displayName: stringField(params.displayName),
         folderMode: stringField(params.folderMode) as "managed_subfolder" | "existing_local_folder" | null,
         accessScope: stringField(params.accessScope) as "shared" | "personal" | "team" | null,
+        teamKey: stringField(params.teamKey),
         settings: typeof params.settings === "object" && params.settings != null ? params.settings as Record<string, unknown> : null,
+        actor: wikiActorFromContext(context),
       });
     });
 
-    ctx.actions.register("update-space", async (params) => {
+    ctx.actions.register("update-space", async (params, context) => {
       return updateSpace(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
@@ -257,26 +298,29 @@ const plugin = definePlugin({
         displayName: stringField(params.displayName),
         status: stringField(params.status) as "active" | "archived" | null,
         settings: typeof params.settings === "object" && params.settings != null ? params.settings as Record<string, unknown> : null,
+        actor: wikiActorFromContext(context),
       });
     });
 
-    ctx.actions.register("bootstrap-space", async (params) => {
+    ctx.actions.register("bootstrap-space", async (params, context) => {
       return bootstrapSpace(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
         spaceSlug: stringField(params.spaceSlug),
+        actor: wikiActorFromContext(context),
       });
     });
 
-    ctx.actions.register("archive-space", async (params) => {
+    ctx.actions.register("archive-space", async (params, context) => {
       return archiveSpace(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
         spaceSlug: stringField(params.spaceSlug),
+        actor: wikiActorFromContext(context),
       });
     });
 
-    ctx.actions.register("create-operation", async (params) => {
+    ctx.actions.register("create-operation", async (params, context) => {
       const operationType = stringField(params.operationType);
       if (
         operationType !== "ingest" &&
@@ -296,6 +340,7 @@ const plugin = definePlugin({
         operationType,
         title: stringField(params.title),
         prompt: stringField(params.prompt),
+        actor: wikiActorFromContext(context),
       });
     });
 
@@ -313,7 +358,7 @@ const plugin = definePlugin({
       });
     });
 
-    ctx.actions.register("write-page", async (params) => {
+    ctx.actions.register("write-page", async (params, context) => {
       return writeWikiPage(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
@@ -324,6 +369,7 @@ const plugin = definePlugin({
         summary: stringField(params.summary),
         sourceRefs: params.sourceRefs,
         writer: "board_ui",
+        actor: wikiActorFromContext(context),
       });
     });
 
@@ -717,7 +763,7 @@ const plugin = definePlugin({
       });
     });
 
-    ctx.actions.register("file-as-page", async (params) => {
+    ctx.actions.register("file-as-page", async (params, context) => {
       return fileQueryAnswerAsPage(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
@@ -729,16 +775,18 @@ const plugin = definePlugin({
         title: stringField(params.title),
         contents: stringField(params.contents),
         expectedHash: stringField(params.expectedHash),
+        actor: wikiActorFromContext(context),
       });
     });
 
-    ctx.actions.register("start-query", async (params) => {
+    ctx.actions.register("start-query", async (params, context) => {
       return startWikiQuerySession(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
         spaceSlug: stringField(params.spaceSlug),
         question: stringField(params.question) ?? "",
         title: stringField(params.title),
+        actor: wikiActorFromContext(context),
       });
     });
 
@@ -820,7 +868,7 @@ const plugin = definePlugin({
       );
     });
 
-    ctx.data.register("pages", async (params) => {
+    ctx.data.register("pages", async (params, context) => {
       const companyId = readCompanyIdFromParams(params);
       return listPages(ctx, {
         companyId,
@@ -829,19 +877,32 @@ const plugin = definePlugin({
         pageType: stringField(params.pageType),
         includeRaw: params.includeRaw === true || params.includeRaw === "true",
         limit: typeof params.limit === "number" ? params.limit : null,
+        actor: wikiActorFromContext(context),
       });
     });
 
-    ctx.data.register("sources", async (params) => {
+    ctx.data.register("sources", async (params, context) => {
       const companyId = readCompanyIdFromParams(params);
-      return listSources(ctx, { companyId, wikiId: stringField(params.wikiId), spaceSlug: stringField(params.spaceSlug), limit: typeof params.limit === "number" ? params.limit : null });
+      return listSources(ctx, {
+        companyId,
+        wikiId: stringField(params.wikiId),
+        spaceSlug: stringField(params.spaceSlug),
+        limit: typeof params.limit === "number" ? params.limit : null,
+        actor: wikiActorFromContext(context),
+      });
     });
 
-    ctx.data.register("page-content", async (params) => {
+    ctx.data.register("page-content", async (params, context) => {
       const companyId = readCompanyIdFromParams(params);
       const path = stringField(params.path);
       if (!path) throw new Error("path is required");
-      return readWikiPage(ctx, { companyId, wikiId: stringField(params.wikiId), spaceSlug: stringField(params.spaceSlug), path });
+      return readWikiPage(ctx, {
+        companyId,
+        wikiId: stringField(params.wikiId),
+        spaceSlug: stringField(params.spaceSlug),
+        path,
+        actor: wikiActorFromContext(context),
+      });
     });
 
     ctx.data.register("template", async (params) => {
@@ -850,7 +911,7 @@ const plugin = definePlugin({
       return readTemplate(ctx, { companyId, path });
     });
 
-    ctx.data.register("operations", async (params) => {
+    ctx.data.register("operations", async (params, context) => {
       const companyId = readCompanyIdFromParams(params);
       return listOperations(ctx, {
         companyId,
@@ -859,6 +920,22 @@ const plugin = definePlugin({
         operationType: stringField(params.operationType),
         status: stringField(params.status),
         limit: typeof params.limit === "number" ? params.limit : null,
+        offset: typeof params.offset === "number" ? params.offset : null,
+        operationIds: stringArrayParam(params.operationIds),
+        actor: wikiActorFromContext(context),
+      });
+    });
+
+    ctx.data.register("query-history", async (params, context) => {
+      const companyId = readCompanyIdFromParams(params);
+      return listQueryHistory(ctx, {
+        companyId,
+        wikiId: stringField(params.wikiId),
+        spaceSlug: stringField(params.spaceSlug),
+        limit: typeof params.limit === "number" ? params.limit : null,
+        offset: typeof params.offset === "number" ? params.offset : null,
+        operationIds: stringArrayParam(params.operationIds),
+        actor: wikiActorFromContext(context),
       });
     });
 
@@ -886,7 +963,7 @@ const plugin = definePlugin({
       });
     });
 
-    ctx.data.register("settings", async (params) => {
+    ctx.data.register("settings", async (params, context) => {
       const companyId = readCompanyIdFromParams(params);
       const folder = await ctx.localFolders.status(companyId, WIKI_ROOT_FOLDER_KEY);
       const overview = await getOverview(ctx, companyId);
@@ -901,7 +978,7 @@ const plugin = definePlugin({
       );
       return {
         folder,
-        spaces: await listSpaces(ctx, { companyId }),
+        spaces: await listSpaces(ctx, { companyId, actor: wikiActorFromContext(context) }),
         managedAgent: overview.managedAgent,
         managedProject: overview.managedProject,
         managedSkills: overview.managedSkills,
@@ -938,6 +1015,7 @@ const plugin = definePlugin({
         body: await listSpaces(ctx, {
           companyId: input.companyId,
           wikiId: stringField(input.query.wikiId),
+          actor: wikiActorFromApiRequest(input),
         }),
       };
     }
@@ -953,7 +1031,9 @@ const plugin = definePlugin({
           displayName: stringField(body?.displayName),
           folderMode: stringField(body?.folderMode) as "managed_subfolder" | "existing_local_folder" | null,
           accessScope: stringField(body?.accessScope) as "shared" | "personal" | "team" | null,
+          teamKey: stringField(body?.teamKey),
           settings: typeof body?.settings === "object" && body.settings != null ? body.settings as Record<string, unknown> : null,
+          actor: wikiActorFromApiRequest(input),
         }),
       };
     }
@@ -968,6 +1048,7 @@ const plugin = definePlugin({
           displayName: stringField(body?.displayName),
           status: stringField(body?.status) as "active" | "archived" | null,
           settings: typeof body?.settings === "object" && body.settings != null ? body.settings as Record<string, unknown> : null,
+          actor: wikiActorFromApiRequest(input),
         }),
       };
     }
@@ -980,6 +1061,7 @@ const plugin = definePlugin({
           companyId: input.companyId,
           wikiId: stringField(body?.wikiId),
           spaceSlug: input.params.spaceSlug,
+          actor: wikiActorFromApiRequest(input),
         }),
       };
     }
@@ -991,6 +1073,7 @@ const plugin = definePlugin({
           companyId: input.companyId,
           wikiId: stringField(body?.wikiId),
           spaceSlug: input.params.spaceSlug,
+          actor: wikiActorFromApiRequest(input),
         }),
       };
     }
@@ -1022,6 +1105,23 @@ const plugin = definePlugin({
           operationType: stringField(input.query.operationType),
           status: stringField(input.query.status),
           limit: typeof input.query.limit === "string" ? Number(input.query.limit) : null,
+          offset: typeof input.query.offset === "string" ? Number(input.query.offset) : null,
+          operationIds: stringArrayParam(input.query.operationIds),
+          actor: wikiActorFromApiRequest(input),
+        }),
+      };
+    }
+
+    if (input.routeKey === "query-history") {
+      return {
+        body: await listQueryHistory(ctx, {
+          companyId: input.companyId,
+          wikiId: stringField(input.query.wikiId),
+          spaceSlug: stringField(input.query.spaceSlug),
+          limit: typeof input.query.limit === "string" ? Number(input.query.limit) : null,
+          offset: typeof input.query.offset === "string" ? Number(input.query.offset) : null,
+          operationIds: stringArrayParam(input.query.operationIds),
+          actor: wikiActorFromApiRequest(input),
         }),
       };
     }
@@ -1036,6 +1136,7 @@ const plugin = definePlugin({
           spaceSlug: stringField(body?.spaceSlug),
           question: stringField(body?.question) ?? "",
           title: stringField(body?.title),
+          actor: wikiActorFromApiRequest(input),
         }),
       };
     }
@@ -1055,6 +1156,7 @@ const plugin = definePlugin({
           title: stringField(body?.title),
           contents: stringField(body?.contents),
           expectedHash: stringField(body?.expectedHash),
+          actor: wikiActorFromApiRequest(input),
         }),
       };
     }

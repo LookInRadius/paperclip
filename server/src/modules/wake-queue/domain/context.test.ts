@@ -155,3 +155,51 @@ describe("context compaction wakes", () => {
     expect(wakeMustNotJoinActiveRun(comment, { issueId: "issue-1", wakeCommentId: "comment-2" }, false)).toBe(false);
   });
 });
+
+describe("plugin session wakes (A19-R01)", () => {
+  it("prevents joining unrelated, different-session, different-prompt, or already-running non-session runs", async () => {
+    const { wakeMustNotJoinActiveRun } = await import("./context.js");
+    const sessionA = {
+      issueId: "issue-1",
+      paperclipAgentMessage: {
+        source: "plugin_session",
+        pluginKey: "paperclip.llm-wiki",
+        sessionId: "sess-a",
+        text: "Prompt A",
+      },
+    };
+    const sessionADiffPrompt = {
+      issueId: "issue-1",
+      paperclipAgentMessage: {
+        source: "plugin_session",
+        pluginKey: "paperclip.llm-wiki",
+        sessionId: "sess-a",
+        text: "Prompt B",
+      },
+    };
+    const sessionB = {
+      issueId: "issue-1",
+      paperclipAgentMessage: {
+        source: "plugin_session",
+        pluginKey: "paperclip.llm-wiki",
+        sessionId: "sess-b",
+        text: "Prompt A",
+      },
+    };
+    const ordinaryRun = { issueId: "issue-1", wakeReason: "issue_assigned" };
+
+    // Signature: wakeMustNotJoinActiveRun(activeRunContext, wakeContext, interactionReceipt, activeRunStatus)
+    // Exact same plugin session + prompt may coalesce (idempotent duplicate).
+    expect(wakeMustNotJoinActiveRun(sessionA, sessionA, false, "queued")).toBe(false);
+    expect(wakeMustNotJoinActiveRun(sessionA, sessionA, false, "running")).toBe(false);
+    // Different session or different prompt must never coalesce.
+    expect(wakeMustNotJoinActiveRun(sessionA, sessionB, false, "queued")).toBe(true);
+    expect(wakeMustNotJoinActiveRun(sessionA, sessionADiffPrompt, false, "queued")).toBe(true);
+    // Incoming plugin session must never attach to an already-running non-session run.
+    expect(wakeMustNotJoinActiveRun(ordinaryRun, sessionA, false, "running")).toBe(true);
+    // Incoming plugin session MAY enrich a queued non-session run before it starts.
+    expect(wakeMustNotJoinActiveRun(ordinaryRun, sessionA, false, "queued")).toBe(false);
+    // Ordinary recovery/sweep wake may coalesce into a live plugin-session run (without overwriting its prompt).
+    expect(wakeMustNotJoinActiveRun(sessionA, ordinaryRun, false, "running")).toBe(false);
+  });
+});

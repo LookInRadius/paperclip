@@ -811,6 +811,22 @@ function useOperations(companyId: string | null, filter: { operationType?: strin
   return usePluginData<OperationsData>("operations", params);
 }
 
+function useQueryHistory(
+  companyId: string | null,
+  filter: { spaceSlug?: string | null; operationIds?: string[] } = {},
+) {
+  const operationIdsKey = filter.operationIds?.length ? filter.operationIds.join(",") : "";
+  const params = useMemo(() => {
+    if (!companyId) return undefined;
+    return {
+      companyId,
+      spaceSlug: filter.spaceSlug ?? null,
+      ...(operationIdsKey ? { operationIds: operationIdsKey.split(",") } : {}),
+    };
+  }, [companyId, filter.spaceSlug, operationIdsKey]);
+  return usePluginData<OperationsData & { hasMore?: boolean }>("query-history", params);
+}
+
 function useTemplate(companyId: string | null, path: string) {
   const params = useMemo(() => {
     if (!companyId) return undefined;
@@ -4322,7 +4338,7 @@ function statusTone(status: string): Tone {
 // Ask tab.
 // ---------------------------------------------------------------------------
 
-type QueryThreadEntry = {
+export type QueryThreadEntry = {
   id: string;
   prompt: string;
   operationId: string | null;
@@ -4332,6 +4348,8 @@ type QueryThreadEntry = {
   status: "queued" | "running" | "done" | "error";
   createdAt: string;
   answer: string;
+  canonicalFinalResponse?: boolean;
+  finalResponsePending?: boolean;
   errorMessage?: string;
 };
 
@@ -4345,12 +4363,57 @@ type QueryStreamEvent = {
   stream?: string | null;
   answer?: string;
   canonicalFinalResponse?: boolean;
+  finalResponsePending?: boolean;
 };
+
+const DEFAULT_FILE_ANSWER_PATH = "wiki/concepts/new-page.md";
 
 function persistedQueryStatus(status: string): QueryThreadEntry["status"] {
   if (status === "done") return "done";
   if (status === "failed" || status === "blocked") return "error";
   return status === "queued" ? "queued" : "running";
+}
+
+/**
+ * Unified final answer resolution shared by streamed delivery (`applyQueryStreamEvent`),
+ * start-query responses, and persisted recovery (`reconcileQueryThread`).
+ * Never falls back to raw streamed chunks when a canonical final response or
+ * persisted final answer string is present (including an intentional empty answer).
+ */
+export function resolveFinalQueryAnswer(input: {
+  canonicalFinalResponse: boolean;
+  answer: string | undefined;
+  localAnswer: string;
+}): string {
+  if (input.canonicalFinalResponse) {
+    return typeof input.answer === "string" ? input.answer : "";
+  }
+  if (typeof input.answer === "string") {
+    return input.answer;
+  }
+  return input.localAnswer;
+}
+
+/**
+ * Resolve the exact payload for an `Accept & file` click on a specific query
+ * thread entry, isolated per entry so concurrent queries never bleed their
+ * answer or file path into one another.
+ */
+export function resolveFileAnswerPayload(
+  entry: QueryThreadEntry | null | undefined,
+  filePathByEntry: Record<string, string>,
+  defaultPath = DEFAULT_FILE_ANSWER_PATH,
+): { path: string; question: string; answer: string; querySessionId: string | null } | null {
+  if (!entry || entry.status !== "done") return null;
+  const answer = entry.answer.trim();
+  const path = (filePathByEntry[entry.id] ?? defaultPath).trim();
+  if (!answer || !path) return null;
+  return {
+    path,
+    question: entry.prompt,
+    answer,
+    querySessionId: entry.querySessionId,
+  };
 }
 
 /** Merge persisted Ask operations into the thread, one entry per operation. */
@@ -4364,7 +4427,9 @@ export function reconcileQueryThread(thread: QueryThreadEntry[], operations: Wik
     if (op.operationType !== "query") continue;
     const status = persistedQueryStatus(op.status);
     const meta = op.metadata ?? {};
-    const answer = typeof meta.answer === "string" ? meta.answer : "";
+    const canonicalFinalResponse = meta.canonicalFinalResponse === true;
+    const finalResponsePending = meta.finalResponsePending === true;
+    const persistedAnswer = typeof meta.answer === "string" ? meta.answer : undefined;
     const errorMessage = typeof meta.errorMessage === "string" ? meta.errorMessage : undefined;
     if (!byOperation.has(op.id)) {
       if (startInFlight) continue;
@@ -4377,19 +4442,40 @@ export function reconcileQueryThread(thread: QueryThreadEntry[], operations: Wik
         channel: `llm-wiki:query:${op.id}`,
         status,
         createdAt: op.createdAt,
-        answer,
+        answer: status === "done"
+          ? resolveFinalQueryAnswer({ canonicalFinalResponse, answer: persistedAnswer, localAnswer: "" })
+          : "",
+        ...(canonicalFinalResponse ? { canonicalFinalResponse: true } : {}),
+        ...(finalResponsePending ? { finalResponsePending: true } : {}),
         ...(status === "error" ? { errorMessage: errorMessage ?? "agent session error" } : {}),
       });
       continue;
     }
     const local = byOperation.get(op.id)!;
-    // A settled local entry is final; only an unsettled one adopts persisted state.
-    if ((local.status === "running" || local.status === "queued") && (status === "done" || status === "error")) {
+    const unsettled = local.status === "running" || local.status === "queued";
+    const lateCanonicalUpdate =
+      status === "done" &&
+      canonicalFinalResponse &&
+      (
+        (local.status === "done" && !local.canonicalFinalResponse) ||
+        (local.status === "error" && local.finalResponsePending === true)
+      );
+    if ((unsettled && (status === "done" || status === "error")) || lateCanonicalUpdate) {
       changed = true;
+      const nextAnswer = status === "done"
+        ? resolveFinalQueryAnswer({
+            canonicalFinalResponse,
+            answer: persistedAnswer,
+            localAnswer: local.answer,
+          })
+        : "";
+      const { errorMessage: _prevError, finalResponsePending: _prevPending, ...baseLocal } = local;
       byOperation.set(op.id, {
-        ...local,
+        ...baseLocal,
         status,
-        answer: status === "done" ? answer || local.answer : local.answer,
+        answer: nextAnswer,
+        ...(status === "done" && canonicalFinalResponse ? { canonicalFinalResponse: true } : {}),
+        ...(status === "error" && finalResponsePending ? { finalResponsePending: true } : {}),
         ...(status === "error" ? { errorMessage: errorMessage ?? local.errorMessage ?? "agent session error" } : {}),
       });
     }
@@ -4413,22 +4499,46 @@ export function applyQueryStreamEvent(
       ? entry.operationId === targetOperationId
       : Boolean(fallbackEntryId && entry.id === fallbackEntryId);
     if (!matches) return entry;
-    // Terminal UI entries never roll back to running or get overwritten by late events.
-    if (entry.status === "done" || entry.status === "error") return entry;
+    const isCanonicalLateDone =
+      event.type === "query.done" &&
+      event.canonicalFinalResponse === true &&
+      (
+        (entry.status === "done" && !entry.canonicalFinalResponse) ||
+        (entry.status === "error" && entry.finalResponsePending === true)
+      );
+    // Terminal UI entries never roll back to running or get overwritten by late
+    // non-canonical events. Only a late committed canonical response may upgrade
+    // a non-canonical or pending-publication entry.
+    if ((entry.status === "done" || entry.status === "error") && !isCanonicalLateDone) return entry;
     if (event.type === "agent.event" && event.eventType === "chunk" && event.message && event.stream !== "stderr") {
       changed = true;
       return { ...entry, answer: entry.answer + event.message, status: "running" as const };
     }
     if (event.type === "query.done") {
       changed = true;
-      const answer = event.canonicalFinalResponse
-        ? (typeof event.answer === "string" ? event.answer : "")
-        : (event.answer || entry.answer);
-      return { ...entry, status: "done" as const, answer };
+      const canonicalFinalResponse = event.canonicalFinalResponse === true;
+      const answer = resolveFinalQueryAnswer({
+        canonicalFinalResponse,
+        answer: typeof event.answer === "string" ? event.answer : undefined,
+        localAnswer: entry.answer,
+      });
+      const { errorMessage: _prevError, finalResponsePending: _prevPending, ...baseEntry } = entry;
+      return {
+        ...baseEntry,
+        status: "done" as const,
+        answer,
+        ...(canonicalFinalResponse ? { canonicalFinalResponse: true } : {}),
+      };
     }
     if (event.type === "query.error") {
       changed = true;
-      return { ...entry, status: "error" as const, errorMessage: event.message ?? "agent session error" };
+      return {
+        ...entry,
+        status: "error" as const,
+        answer: "",
+        ...(event.finalResponsePending ? { finalResponsePending: true } : {}),
+        errorMessage: event.message ?? "agent session error",
+      };
     }
     return entry;
   });
@@ -4445,17 +4555,10 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
   const [thread, setThread] = useState<QueryThreadEntry[]>([]);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
-  const [filePath, setFilePath] = useState("wiki/concepts/new-page.md");
-  const [fileBody, setFileBody] = useState("");
-  const [filing, setFiling] = useState<string | null>(null);
+  const [filePathByEntry, setFilePathByEntry] = useState<Record<string, string>>({});
+  const [filingEntryIds, setFilingEntryIds] = useState<Record<string, boolean>>({});
+  const filingInFlightRef = useRef(new Set<string>());
   const nextEntrySeq = useRef(0);
-  const fileSource = useMemo(() => {
-    for (let i = thread.length - 1; i >= 0; i -= 1) {
-      const entry = thread[i];
-      if (entry.answer.trim()) return entry;
-    }
-    return null;
-  }, [thread]);
 
   const activeEntry = useMemo(() => {
     for (let i = thread.length - 1; i >= 0; i -= 1) {
@@ -4465,16 +4568,29 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
     return null;
   }, [thread]);
 
+  const trackedOperationIds = useMemo(
+    () => thread.map((entry) => entry.operationId).filter((id): id is string => Boolean(id)),
+    [thread],
+  );
+
   useEffect(() => {
     setThread([]);
+    setFilePathByEntry({});
+    setFilingEntryIds({});
+    filingInFlightRef.current.clear();
   }, [context.companyId, activeSpaceSlug]);
 
-  // Every Ask is recovered from its persisted operation, independently of the
-  // live stream: after a reload, for concurrent asks (the stream follows only
-  // one), and when the run finished before the stream was subscribed.
-  const persisted = useOperations(context.companyId, { operationType: "query", spaceSlug: activeSpaceSlug });
+  // Every Ask is recovered from the actor-scoped query-history endpoint,
+  // passing tracked operationIds so entries outside the latest 50 are always
+  // reconciled after reload, concurrent execution, or pre-subscription finish.
+  const persisted = useQueryHistory(context.companyId, {
+    spaceSlug: activeSpaceSlug,
+    operationIds: trackedOperationIds,
+  });
   const refreshPersisted = persisted.refresh;
-  const hasUnsettled = thread.some((entry) => entry.status === "running" || entry.status === "queued");
+  const hasUnsettled = thread.some(
+    (entry) => entry.status === "running" || entry.status === "queued" || entry.finalResponsePending === true,
+  );
   useEffect(() => {
     if (!hasUnsettled) return;
     const timer = setInterval(() => refreshPersisted(), 3000);
@@ -4494,10 +4610,7 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
     if (!stream.lastEvent) return;
     const event = stream.lastEvent;
     setThread((prev) => applyQueryStreamEvent(prev, event, activeEntry?.id ?? null));
-    if (event.type === "query.done" && event.answer && !fileBody.trim()) {
-      setFileBody(event.answer);
-    }
-  }, [fileBody, stream.lastEvent, activeEntry?.id]);
+  }, [stream.lastEvent, activeEntry?.id]);
 
   async function send() {
     if (!context.companyId || !prompt.trim()) return;
@@ -4524,6 +4637,7 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
         issue?: { identifier?: string | null };
         status?: string;
         answer?: string;
+        canonicalFinalResponse?: boolean;
         errorMessage?: string;
       };
       // The run may finish before this component subscribes to the stream;
@@ -4537,15 +4651,24 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
           hiddenIssueIdentifier: result.issue?.identifier ?? null,
           channel: result.channel ?? `llm-wiki:query:${result.operationId}`,
           status: settled ? (result.status === "done" ? "done" : "error") : "running",
-          ...(settled && result.status === "done" ? { answer: result.answer ?? entry.answer } : {}),
-          ...(settled && result.status === "failed" ? { errorMessage: result.errorMessage ?? "agent session error" } : {}),
+          ...(settled && result.status === "done"
+            ? {
+                answer: resolveFinalQueryAnswer({
+                  canonicalFinalResponse: result.canonicalFinalResponse === true,
+                  answer: typeof result.answer === "string" ? result.answer : undefined,
+                  localAnswer: entry.answer,
+                }),
+                ...(result.canonicalFinalResponse ? { canonicalFinalResponse: true } : {}),
+              }
+            : {}),
+          ...(settled && result.status === "failed" ? { answer: "", errorMessage: result.errorMessage ?? "agent session error" } : {}),
         } : entry,
       ));
       setPrompt("");
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setThread((prev) => prev.map((entry) =>
-        entry.id === entryId ? { ...entry, status: "error", errorMessage: message } : entry,
+        entry.id === entryId ? { ...entry, status: "error", answer: "", errorMessage: message } : entry,
       ));
       toast({ tone: "error", title: "Ask failed", body: message });
     } finally {
@@ -4553,28 +4676,34 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
     }
   }
 
-  async function fileAnswer(entry?: QueryThreadEntry) {
-    const source = entry ?? fileSource;
-    const answer = fileBody.trim() || source?.answer.trim() || "";
-    if (!context.companyId || !filePath.trim() || !answer) return;
-    setFiling(source?.id ?? "manual");
+  async function fileAnswer(entry: QueryThreadEntry) {
+    if (!context.companyId) return;
+    if (filingInFlightRef.current.has(entry.id)) return;
+    const payload = resolveFileAnswerPayload(entry, filePathByEntry);
+    if (!payload) return;
+    filingInFlightRef.current.add(entry.id);
+    setFilingEntryIds((prev) => ({ ...prev, [entry.id]: true }));
     try {
       await fileAsPage({
         companyId: context.companyId,
         wikiId: overview.wikiId,
         spaceSlug: activeSpaceSlug,
-        path: filePath.trim(),
-        question: source?.prompt,
-        answer,
-        querySessionId: source?.querySessionId,
+        path: payload.path,
+        question: payload.question,
+        answer: payload.answer,
+        querySessionId: payload.querySessionId,
       });
-      toast({ tone: "success", title: "Answer filed", body: `Wrote ${filePath.trim()} and recorded a file-as-page task.` });
-      setFileBody("");
+      toast({ tone: "success", title: "Answer filed", body: `Wrote ${payload.path} and recorded a file-as-page task.` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       toast({ tone: "error", title: "Could not file answer", body: message });
     } finally {
-      setFiling(null);
+      filingInFlightRef.current.delete(entry.id);
+      setFilingEntryIds((prev) => {
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
     }
   }
 
@@ -4587,7 +4716,10 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
           </Callout>
         ) : null}
         <div style={{ display: "grid", gap: 22, marginTop: 18 }}>
-          {thread.map((entry) => (
+          {thread.map((entry) => {
+            const entryPath = filePathByEntry[entry.id] ?? DEFAULT_FILE_ANSWER_PATH;
+            const entryFiling = Boolean(filingEntryIds[entry.id]);
+            return (
             <div key={entry.id}>
               <Tiny style={{ marginBottom: 4 }}>You · {formatTime(entry.createdAt)}</Tiny>
               <div style={{ background: tokens.card, border: `1px solid ${tokens.border}`, padding: "10px 12px", borderRadius: 8, fontSize: 13 }}>{entry.prompt}</div>
@@ -4612,16 +4744,21 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
                 <div style={{ marginTop: 10, border: `1px dashed ${tokens.border}`, borderRadius: 8, padding: "10px 12px" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <strong style={{ fontSize: 13 }}>📑 File this answer as a wiki page?</strong>
-                    <Tiny style={{ marginLeft: isMobile ? 0 : "auto", width: isMobile ? "100%" : undefined }}>Path: <Mono>{filePath}</Mono></Tiny>
+                    <Tiny style={{ marginLeft: isMobile ? 0 : "auto", width: isMobile ? "100%" : undefined }}>Path: <Mono>{entryPath}</Mono></Tiny>
                   </div>
                   <div style={{ display: "flex", gap: 6, marginTop: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    <TextInput value={filePath} onChange={(e) => setFilePath(e.target.value)} style={{ maxWidth: isMobile ? "none" : 360 }} />
-                    <Button size="sm" variant="primary" onClick={() => fileAnswer(entry)} disabled={!filePath.trim()} loading={filing === entry.id}>Accept &amp; file</Button>
+                    <TextInput
+                      value={entryPath}
+                      onChange={(e) => setFilePathByEntry((prev) => ({ ...prev, [entry.id]: e.target.value }))}
+                      style={{ maxWidth: isMobile ? "none" : 360 }}
+                    />
+                    <Button size="sm" variant="primary" onClick={() => fileAnswer(entry)} disabled={!entryPath.trim() || entryFiling} loading={entryFiling}>Accept &amp; file</Button>
                   </div>
                 </div>
               ) : null}
             </div>
-          ))}
+            );
+          })}
         </div>
         <div style={{ borderTop: `1px solid ${tokens.border}`, paddingTop: 14, marginTop: 22 }}>
           <TextArea value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Ask the wiki…" rows={3} />

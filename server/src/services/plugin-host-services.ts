@@ -920,20 +920,6 @@ export function buildHostServices(
       .where(and(eq(issuesTable.companyId, companyId), inArray(issuesTable.id, uniqueIds)));
     return pluginReadableIssueIds(rows);
   };
-  // Per-issue admission chain: concurrent session launches for one issue run
-  // one at a time, so the second sees the first one's live run and attaches.
-  const issueLaunchTails = new Map<string, Promise<unknown>>();
-  const serializeIssueLaunch = async <T,>(issueId: string, work: () => Promise<T>): Promise<T> => {
-    const previous = issueLaunchTails.get(issueId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(work);
-    const tail = next.catch(() => undefined);
-    issueLaunchTails.set(issueId, tail);
-    try {
-      return await next;
-    } finally {
-      if (issueLaunchTails.get(issueId) === tail) issueLaunchTails.delete(issueId);
-    }
-  };
   // Fetch an issue and require it be both in-company and readable by a
   // non-member plugin. A private (unreadable) issue throws the same "not found"
   // error a genuinely missing issue would, so its existence never leaks. This
@@ -3656,60 +3642,32 @@ export function buildHostServices(
         }
         const boundIssueId = boundIssue?.id ?? null;
 
-        // Admit exactly one run per issue. The assigned-work sweep can start
-        // the same assigned issue; so can a concurrent sendMessage. Serialize
-        // callers in this process, then attach to a run that is already live
-        // for the issue instead of queueing a second (deferred) one.
-        const launch = async () => {
-          if (boundIssueId) {
-            const [live] = await db
-              .select()
-              .from(heartbeatRuns)
-              .where(and(
-                eq(heartbeatRuns.companyId, companyId),
-                eq(heartbeatRuns.agentId, session.agentId),
-                inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${boundIssueId}`,
-              ))
-              .orderBy(heartbeatRuns.createdAt)
-              .limit(1);
-            if (live) {
-              const snapshot = live.contextSnapshot && typeof live.contextSnapshot === "object"
-                ? live.contextSnapshot as Record<string, unknown>
-                : null;
-              // If the live run already carries a plugin session prompt (or is
-              // already running/scheduled), attach directly. If a queued run
-              // was created by recovery without paperclipAgentMessage, fall
-              // through to heartbeat.wakeup so wake-queue coalesces under the
-              // issue row lock and merges the prompt without queueing a second run.
-              if (live.status !== "queued" || snapshot?.paperclipAgentMessage) {
-                return live;
-              }
-            }
-          }
-          return heartbeat.wakeup(session.agentId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: params.reason ?? null,
-            payload: boundIssueId ? { prompt: params.prompt, issueId: boundIssueId } : { prompt: params.prompt },
-            contextSnapshot: {
-              ...(boundIssueId ? { issueId: boundIssueId, taskId: boundIssueId } : {}),
-              taskKey: session.taskKey,
-              wakeReason: params.reason ?? null,
-              wakeSource: "automation",
-              wakeTriggerDetail: "system",
-              paperclipAgentMessage: {
-                text: params.prompt,
-                source: "plugin_session",
-                pluginKey,
-                sessionId: params.sessionId,
-              },
+        // Admit atomically through heartbeat.wakeup under PostgreSQL's issue row
+        // lock (`FOR UPDATE`). With `allowDeferredExecution: false`, an active
+        // incompatible run rejects immediately instead of attaching to an
+        // irrelevant run or queueing a late repeat wake.
+        const run = await heartbeat.wakeup(session.agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: params.reason ?? null,
+          ...(boundIssueId ? { allowDeferredExecution: false } : {}),
+          payload: boundIssueId ? { prompt: params.prompt, issueId: boundIssueId } : { prompt: params.prompt },
+          contextSnapshot: {
+            ...(boundIssueId ? { issueId: boundIssueId, taskId: boundIssueId } : {}),
+            taskKey: session.taskKey,
+            wakeReason: params.reason ?? null,
+            wakeSource: "automation",
+            wakeTriggerDetail: "system",
+            paperclipAgentMessage: {
+              text: params.prompt,
+              source: "plugin_session",
+              pluginKey,
+              sessionId: params.sessionId,
             },
-            requestedByActorType: "system",
-            requestedByActorId: pluginId,
-          });
-        };
-        const run = boundIssueId ? await serializeIssueLaunch(boundIssueId, launch) : await launch();
+          },
+          requestedByActorType: "system",
+          requestedByActorId: pluginId,
+        });
         if (!run) throw new Error("Agent wakeup was skipped by heartbeat policy");
 
         // Subscribe to live events and forward to the plugin worker as notifications.
@@ -3720,10 +3678,30 @@ export function buildHostServices(
 
           let active = true;
           let terminalDelivered = false;
+          let cleanedUp = false;
+          let unsubscribe: (() => void) | null = null;
+          let delivery: ReturnType<typeof createLiveEventDelivery> | null = null;
+          let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+          let entry: { unsubscribe: () => void; timer: ReturnType<typeof setTimeout> } | null = null;
+
+          const stopDelivery = () => {
+            active = false;
+            delivery?.dispose();
+            unsubscribe?.();
+            unsubscribe = null;
+          };
           const cleanup = () => {
+            if (cleanedUp) return;
+            cleanedUp = true;
             stopDelivery();
-            clearTimeout(timeoutTimer);
-            activeSubscriptions.delete(entry);
+            if (timeoutTimer) {
+              clearTimeout(timeoutTimer);
+              timeoutTimer = null;
+            }
+            if (entry) {
+              activeSubscriptions.delete(entry);
+              entry = null;
+            }
           };
           const failDelivery = () => {
             if (!active) return;
@@ -3736,7 +3714,7 @@ export function buildHostServices(
               logger.warn({ err, pluginId, runId: run.id }, "plugin session delivery unavailable");
             }
           };
-          const delivery = createLiveEventDelivery({
+          delivery = createLiveEventDelivery({
             socket: {
               get readyState() { return active ? 1 : 3; },
               send(encoded, callback) {
@@ -3830,7 +3808,26 @@ export function buildHostServices(
                 isActive: () => active && !terminalDelivered,
               });
               if (canonical.kind === "text") {
-                return { ...event, payload: { ...payload, finalText: canonical.text, canonicalFinalResponse: true } };
+                return {
+                  ...event,
+                  payload: {
+                    ...payload,
+                    finalText: canonical.text,
+                    canonicalFinalResponse: true,
+                    finalResponseCommentPublished: canonical.commentPublished,
+                    ...(canonical.commentId ? { finalResponseCommentId: canonical.commentId } : {}),
+                  },
+                };
+              }
+              if (canonical.kind === "not_native" && canonical.commentPublished) {
+                return {
+                  ...event,
+                  payload: {
+                    ...payload,
+                    finalResponseCommentPublished: true,
+                    ...(canonical.commentId ? { finalResponseCommentId: canonical.commentId } : {}),
+                  },
+                };
               }
               if (canonical.kind === "failed") {
                 return { ...event, payload: { ...payload, finalText: null, finalResponseFailed: true, canonicalFinalResponse: true } };
@@ -3847,48 +3844,61 @@ export function buildHostServices(
           // Events stay ordered: each waits for the previous one's resolution.
           let enqueueTail: Promise<void> = Promise.resolve();
           const enqueueResolved = (event: import("@paperclipai/shared").LiveEvent) => {
+            if (!active || terminalDelivered) return;
             enqueueTail = enqueueTail
-              .then(async () => { if (active) delivery.enqueue(await resolveTerminalEvent(event)); })
+              .then(async () => {
+                if (active && !terminalDelivered) {
+                  delivery?.enqueue(await resolveTerminalEvent(event));
+                }
+              })
               .catch((err) => { logger.warn({ err, pluginId, runId: run.id }, "plugin session event enqueue failed"); });
           };
-          const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
-            if (event.payload.runId === run.id &&
-                ["heartbeat.run.log", "heartbeat.run.event", "heartbeat.run.status"].includes(event.type)) enqueueResolved(event);
-          });
-          const stopDelivery = () => { active = false; delivery.dispose(); unsubscribe(); };
 
-          // The run may have reached a terminal status before the subscription
-          // existed (fast completion/failure/cancel). Reconcile from the DB.
-          try {
-            const [current] = await db
-              .select()
-              .from(heartbeatRuns)
-              .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)));
-            if (current && typeof current.status === "string" && TERMINAL_STATUSES.has(current.status)) {
-              enqueueResolved({
-                id: 0,
-                type: "heartbeat.run.status",
-                companyId,
-                createdAt: new Date().toISOString(),
-                payload: buildHeartbeatRunStatusLiveEventPayload(current as never),
-              } as never);
-            }
-          } catch (err) {
-            logger.warn({ err, pluginId, runId: run.id }, "plugin session terminal-state reconciliation failed");
-          }
-
-          // Safety-net timeout: if the run never reaches a terminal status,
-          // force-cleanup the subscription to prevent unbounded leaks.
-          const timeoutTimer = setTimeout(() => {
+          // Initialize timeout and register active subscription BEFORE subscribing
+          // to live events or awaiting DB reconciliation, so synchronous/fast
+          // terminal events or dispose() can always run cleanup safely with no
+          // TDZ access or leaked timer/entry.
+          timeoutTimer = setTimeout(() => {
             logger.warn(
               { pluginId, pluginKey, runId: run.id },
               "session event subscription timed out — forcing cleanup",
             );
             failDelivery();
           }, SESSION_EVENT_SUBSCRIPTION_TIMEOUT_MS);
-
-          const entry = { unsubscribe: stopDelivery, timer: timeoutTimer };
+          entry = { unsubscribe: stopDelivery, timer: timeoutTimer };
           activeSubscriptions.add(entry);
+
+          unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
+            if (event.payload.runId === run.id &&
+                ["heartbeat.run.log", "heartbeat.run.event", "heartbeat.run.status"].includes(event.type)) enqueueResolved(event);
+          });
+
+          // The run may have reached a terminal status before the subscription
+          // existed (fast completion/failure/cancel). Reconcile from the DB.
+          if (active && !terminalDelivered && !disposed) {
+            try {
+              const [current] = await db
+                .select()
+                .from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)));
+              if (disposed) {
+                cleanup();
+              } else if (active && !terminalDelivered && current && typeof current.status === "string" && TERMINAL_STATUSES.has(current.status)) {
+                enqueueResolved({
+                  id: 0,
+                  type: "heartbeat.run.status",
+                  companyId,
+                  createdAt: new Date().toISOString(),
+                  payload: buildHeartbeatRunStatusLiveEventPayload(current as never),
+                } as never);
+              }
+            } catch (err) {
+              logger.warn({ err, pluginId, runId: run.id }, "plugin session terminal-state reconciliation failed");
+            }
+          }
+          if (disposed) {
+            cleanup();
+          }
         }
 
         return { runId: run.id };
