@@ -101,3 +101,14 @@ Decision: stop creating serial diagnostic epochs. The next engineering artifact 
 
 - Docker CLI reads a custom seccomp profile on the Windows client and sends the JSON contents in `HostConfig.SecurityOpt` as `seccomp=<profile-json>`; it does not require the Linux daemon to open the Windows path. The same inline form is used by Moby when constructing custom seccomp options. See Docker docs and CLI/Moby implementation references in the engineering notes.
 - `Invoke-A19G536Plan.ps1` now validates the local profile JSON and prepares the inline option in memory, reporting only byte count and SHA256. This remains Plan-only: no create/start request is sent, and no claim is made that the profile is active until a controlled container create and runtime verification succeed.
+
+- `Invoke-A19G537PayloadPlan.ps1` — G5.37 read-only App create-payload builder. Reads the DPAPI snapshot and live-inspects only the pinned App, constructs a reviewed Config/HostConfig/NetworkingConfig payload in memory, inserts compact inline seccomp JSON in `HostConfig.SecurityOpt`, rejects unknown non-default HostConfig fields, and emits only fingerprints/counts. Sends GET only; never prints payload, Env values, profile JSON or secrets. App-only: Sidecar payload is deferred until the replacement App ID exists. Operator run pending.
+
+## G5.36 acceptance
+
+Operator reported `PASS_A19_G536_INLINE_SECCOMP_PLAN` on 2026-12-19: all live/snapshot identity and restore checks passed; seccomp profile hash and JSON validation passed; inline `HostConfig.SecurityOpt` value prepared in memory (47,173 UTF-8 bytes), with no Docker mutations. The profile has not yet been applied to a created container.
+
+## G5.37 payload planning
+
+- `A19_G537_CREATE_PAYLOAD_BUILDER_DESIGN.md` specifies a read-only create-payload builder and fail-closed handling of unknown non-default fields.
+- `Invoke-A19G537PayloadPlan.ps1` constructs the App create body in memory only. It deliberately omits Docker-generated Hostname and inactive ConsoleSize, preserves Entrypoint/Cmd as arrays, uses the exact immutable image ID and existing network/bind/port settings, and does not create or start anything. Static review only; operator run pending.
