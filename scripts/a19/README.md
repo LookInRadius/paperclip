@@ -49,7 +49,8 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - `Test-A19ResponsesSidecar.ps1` — functional GET /v1/models and POST /v1/responses fixture smoke test; PASS reported on 2026-12-19.
 - `Get-A19CodexContainerPreflight.ps1` — read-only, sanitized inventory of the app container and search for the previously audited seccomp profile hash; PASS reported on 2026-12-19, profile file not found.
 - `Restore-A19CodexSeccompProfile.ps1` — reconstructs the G5.21 profile from the pinned Moby default profile and recovered rules; writes only to TEMP, changes no Docker resources; operator reported exact SHA256 match on 2026-12-19.
-- `Get-A19G527ChangeReadiness.ps1` — read-only capture of app, Responses Sidecar, and PostgreSQL Docker inspect records; stores full inspect data encrypted with Windows DPAPI for the current user and writes a sanitized summary. No Docker resources are changed.
+- `Get-A19G527ChangeReadiness.ps1` — read-only capture of app, Responses Sidecar, and PostgreSQL Docker inspect records; stores full inspect data encrypted with Windows DPAPI for the current user and writes a sanitized summary. PASS reported on 2026-12-19.
+- `Get-A19G527RecreatePlan.ps1` — read-only analysis of the DPAPI bundle, showing the full set of recreate-relevant Docker settings while suppressing environment-variable values. Committed; awaiting operator run.
 
 ## Next acceptance gate
 
