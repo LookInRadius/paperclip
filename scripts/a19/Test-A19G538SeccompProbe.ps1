@@ -150,12 +150,7 @@ try {
                 throw 'NAMED_PROBE_OWNERSHIP_CHECK_FAILED; CONTAINER_LEFT_IN_PLACE'
             }
             $cleanupId=[string]$named.Id
-            if ($cleanupId -notmatch '^[0-9a-f]{64}
-if (!$cleanupPassed) { throw 'PROBE_CLEANUP_NOT_CONFIRMED' }
-if (!$baselineAfterPassed) { throw 'BASELINE_POSTCHECK_NOT_CONFIRMED' }
-Write-Host 'PERSISTENT_VOLUMES_UNCHANGED=BY_SCOPE'
-Write-Host 'RESULT=PASS_A19_G538_SECCOMP_PROBE'
-) { throw 'NAMED_PROBE_ID_INVALID; CONTAINER_LEFT_IN_PLACE' }
+            if ($cleanupId -notmatch '^[0-9a-f]{64}$') { throw 'NAMED_PROBE_ID_INVALID; CONTAINER_LEFT_IN_PLACE' }
         } elseif ($byName.StatusCode -eq 404) {
             $cleanupPassed=$true
         } else {
