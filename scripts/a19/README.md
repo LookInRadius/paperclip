@@ -115,3 +115,10 @@ Operator reported `PASS_A19_G536_INLINE_SECCOMP_PLAN` on 2026-12-19: all live/sn
 
 
 G5.37 review note: first operator run identified `MaskedPaths` and `ReadonlyPaths` in inspect `HostConfig`. These are daemon/runtime metadata, not create-request settings. The builder now requires snapshot/live presence parity, array-of-string types and exact equality, reports counts only, and omits both from the create body. `ConsoleSize` remains omitted only when `Tty=false`. Updated script commits: `e80a696`, `0a611fe`; design clarification: `3dc51d0`. Retest pending.
+
+
+## G5.37 operator acceptance and follow-up
+
+Operator reported `PASS_A19_G537_APP_PAYLOAD_PLAN` on 2026-12-19. Runtime metadata `MaskedPaths` (12 entries) and `ReadonlyPaths` (5 entries) were verified and omitted; inactive `ConsoleSize` was omitted; all App payload checks passed. Payload fingerprint: `775DB21F32EFECA4EE09A6915C15E4DF647B96ADCCBEC33860E7AB8C126A9E34` (13,647 UTF-8 bytes). No create request was sent and Docker was not mutated.
+
+A final static-review hardening was added after acceptance: the builder now also rejects unknown non-default Config fields and omits `Config.Hostname` only when it exactly matches the old container's generated 12-character ID prefix. Any other non-default hostname blocks the plan. Script commit: `0a96f58`; contract commit: `3aa6b72`. Operator rerun is required to validate this additional guard before payload freeze.
