@@ -93,7 +93,8 @@ foreach($n in $runtimeMetadata) {
         if ($sp.Value -isnot [array] -or $lp.Value -isnot [array]) { throw ("RUNTIME_METADATA_TYPE_INVALID_{0}" -f $n) }
         if ((Get-A19Json $sp.Value) -ne (Get-A19Json $lp.Value)) { throw ("RUNTIME_METADATA_DRIFT_{0}" -f $n) }
         if (@($sp.Value | Where-Object { $_ -isnot [string] }).Count -gt 0) { throw ("RUNTIME_METADATA_ENTRY_TYPE_INVALID_{0}" -f $n) }
-        Write-Host ("{0}_RUNTIME_METADATA_OMITTED=PASS;COUNT={1}" -f $n,@($sp.Value).Count)
+        $pathCount = @($sp.Value).Count
+        Write-Host ("{0}_RUNTIME_METADATA_OMITTED=PASS;COUNT={1}" -f $n,$pathCount)
     }
 }
 if ($snapApp.Config.Tty -ne $true -and $snapApp.HostConfig.PSObject.Properties['ConsoleSize']) { Write-Host 'INACTIVE_CONSOLE_SIZE_OMITTED=PASS' }
