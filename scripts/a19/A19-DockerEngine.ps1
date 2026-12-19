@@ -2,6 +2,8 @@
 # Windows PowerShell 5.1 / .NET Framework. Defines functions only; performs no request
 # unless Invoke-A19DockerApi is explicitly called by a caller.
 # The caller must pass a relative Docker Engine API path, e.g. /_ping or /containers/json.
+# Connect timeout is enforced; NamedPipeClientStream on .NET Framework does not
+# support synchronous ReadTimeout/WriteTimeout. Call only bounded, known endpoints.
 # No credentials are accepted or emitted. Docker Desktop local named pipe only.
 
 function Read-A19PipeLine {
@@ -42,8 +44,6 @@ function Invoke-A19DockerApi {
     $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'docker_engine', [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::None)
     try {
         $pipe.Connect($TimeoutMs)
-        $pipe.ReadTimeout = $TimeoutMs
-        $pipe.WriteTimeout = $TimeoutMs
         $payload = [byte[]]@()
         if ($null -ne $Body) {
             if ($Body -is [byte[]]) { $payload = $Body }
