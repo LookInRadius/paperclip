@@ -31,7 +31,7 @@ function Get-A19Sha256([byte[]]$Bytes) {
 }
 function Get-A19CanonicalHash([object]$Value) {
     $json = ConvertTo-Json -InputObject $Value -Depth 100 -Compress
-    return Get-A19Sha256 ([Text.Encoding]::UTF8.GetBytes($json))
+    return (Get-A19Sha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($json)))
 }
 function Get-A19Snapshot {
     param([string]$Directory)
@@ -81,6 +81,17 @@ $checks = [ordered]@{
     AppEnvironmentUnchanged = ((Get-A19CanonicalHash $liveApp.Config.Env) -eq (Get-A19CanonicalHash $snapApp.Config.Env))
     AppHostConfigUnchanged = ((Get-A19CanonicalHash $liveApp.HostConfig) -eq (Get-A19CanonicalHash $snapApp.HostConfig))
     AppMountsUnchanged = ((Get-A19CanonicalHash $liveApp.Mounts) -eq (Get-A19CanonicalHash $snapApp.Mounts))
+    AppNetworkUnchanged = ($liveApp.HostConfig.NetworkMode -eq $snapApp.HostConfig.NetworkMode -and $liveApp.HostConfig.NetworkMode -eq 'paperclip-a19-test-net')
+    AppPublishedPortUnchanged = ((Get-A19CanonicalHash $liveApp.HostConfig.PortBindings) -eq (Get-A19CanonicalHash $snapApp.HostConfig.PortBindings))
+    AppPrivateIpc = ($liveApp.HostConfig.IpcMode -eq 'private')
+    AppPrivateCgroup = ($liveApp.HostConfig.CgroupnsMode -eq 'private')
+    SidecarEnvironmentUnchanged = ((Get-A19CanonicalHash $liveSide.Config.Env) -eq (Get-A19CanonicalHash $snapSide.Config.Env))
+    SidecarEntrypointUnchanged = ((Get-A19CanonicalHash $liveSide.Config.Entrypoint) -eq (Get-A19CanonicalHash $snapSide.Config.Entrypoint))
+    SidecarCommandUnchanged = ((Get-A19CanonicalHash $liveSide.Config.Cmd) -eq (Get-A19CanonicalHash $snapSide.Config.Cmd))
+    SidecarRunsAsNode = ($liveSide.Config.User -eq 'node')
+    SidecarDropsAllCapabilities = (@($liveSide.HostConfig.CapDrop) -contains 'ALL')
+    SidecarNoNewPrivileges = (@($liveSide.HostConfig.SecurityOpt) -contains 'no-new-privileges')
+    SidecarSharesAppNetworkNamespace = ($liveSide.HostConfig.NetworkMode -eq "container:$($liveApp.Id)")
     SidecarSourceHash = ((Test-Path -LiteralPath $SidecarSourcePath) -and ((Get-FileHash -LiteralPath $SidecarSourcePath -Algorithm SHA256).Hash -eq $expected.SidecarHash))
     SeccompProfileHash = ((Test-Path -LiteralPath $ProfilePath) -and ((Get-FileHash -LiteralPath $ProfilePath -Algorithm SHA256).Hash -eq $expected.ProfileHash))
 }
