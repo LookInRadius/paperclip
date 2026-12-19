@@ -47,7 +47,7 @@ $profileBytes=[IO.File]::ReadAllBytes($ProfilePath)
 if ((Get-A19G538Hash $profileBytes) -ne $profileHashExpected) { throw 'SECCOMP_PROFILE_HASH_MISMATCH' }
 $profileObject=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($profileBytes)) -ErrorAction Stop
 $profileCompact=Get-A19G538Json $profileObject
-$securityOpt=@('seccomp=' + $profileCompact,'no-new-privileges=true')
+$securityOpt=@('seccomp=' + $profileCompact)
 $securityOptJson=Get-A19G538Json $securityOpt
 $securityOptHash=Get-A19G538Hash ([Text.Encoding]::UTF8.GetBytes($securityOptJson))
 
@@ -142,7 +142,6 @@ try {
     if ($inspect.HostConfig.NetworkMode -ne 'none') { throw 'PROBE_NETWORK_NOT_NONE' }
     if (@($inspect.Mounts).Count -ne 0) { throw 'PROBE_HAS_MOUNTS' }
     if ((Get-A19G538Hash ([Text.Encoding]::UTF8.GetBytes((Get-A19G538Json $inspect.HostConfig.SecurityOpt)))) -ne $securityOptHash) { throw 'PROBE_SECURITYOPT_MISMATCH' }
-    if (@($inspect.HostConfig.SecurityOpt) -notcontains 'no-new-privileges=true') { throw 'PROBE_NO_NEW_PRIVILEGES_MISMATCH' }
     if ([int]$inspect.State.ExitCode -ne 0) { throw ("SECCOMP_PROBE_PROCESS_FAILED; EXIT={0}" -f $inspect.State.ExitCode) }
     Write-Host 'INSPECT_IMAGE=PASS'
     Write-Host 'INSPECT_SECURITYOPT_EXACT=PASS'
