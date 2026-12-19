@@ -51,7 +51,7 @@ $securityOpt=@('seccomp=' + $profileCompact,'no-new-privileges')
 $securityOptJson=Get-A19G538Json $securityOpt
 $securityOptHash=Get-A19G538Hash ([Text.Encoding]::UTF8.GetBytes($securityOptJson))
 
-$probeCode="const fs=require('fs');const s=fs.readFileSync('/proc/self/status','utf8');const m=(s.match(/^Seccomp:\\s*(\\d+)/m)||[])[1]||'missing';console.log('SECCOMP_MODE='+m);process.exit(m==='2'?0:41);"
+$probeCode="const fs=require('fs');const s=fs.readFileSync('/proc/self/status','utf8');const m=(s.match(/^Seccomp:\s*(\d+)/m)||[])[1]||'missing';console.log('SECCOMP_MODE='+m);process.exit(m==='2'?0:41);"
 $config=[ordered]@{
     Image=$imageId
     Entrypoint=@('node')
