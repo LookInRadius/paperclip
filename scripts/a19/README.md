@@ -60,6 +60,8 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 
 ## G5.34 transaction design
 
+- `A19-DockerEngine.ps1` — low-level Docker Desktop named-pipe HTTP transport for Windows PowerShell 5.1. Defines request/response functions, bounded response reads, JSON conversion, and `/​_ping` API-version negotiation. Importing it performs no requests or mutations. Static review only; not yet operator-tested, and not a transaction runner.
+
 - `A19_G534_TRANSACTION_DESIGN.md` — consolidated transaction design. It records why Docker CLI `--entrypoint` is insufficient for preserving the audited multi-element Entrypoint and specifies the Docker Engine API approach, rollback order, immutable resources, and final acceptance gate. Design only; no Docker mutations.
 
 ## Next acceptance gate
