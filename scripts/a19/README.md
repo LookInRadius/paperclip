@@ -137,3 +137,5 @@ A final static-review hardening was added after acceptance: the builder now also
 - Operator accepted the original G5.37 payload plan. A later static hardening adds validation of unknown non-default Config fields and omits the generated Hostname only when it equals the old container's short ID. That final hardening has not yet been operator-run. Rerun `Invoke-A19G537PayloadPlan.ps1` from commit `0a96f58` or later before treating the payload as frozen.
 
 G5.38 static review correction: the Node probe's `/proc/self/status` parser now uses the correct JavaScript whitespace/digit regex. Commit `8c93761`. Operator Plan run pending; no Docker mutations have been performed by this work.
+
+G5.38 final static-output correction: Plan mode and Execute mode are now labeled separately; `DOCKER_MUTATIONS=NONE` is emitted only in Plan mode. Commit `17e8a4d`.
