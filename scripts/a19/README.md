@@ -30,7 +30,7 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - Sidecar functional smoke test passed on 2026-12-19: `GET /v1/models` returned `gpt-5.6-sol`; `POST /v1/responses` returned the expected fixture response. Result: `PASS_A19_SIDECAR_FUNCTIONAL`.
 - Sidecar currently shares the Paperclip app network namespace. Replacing the app changes its container ID and requires planned Sidecar reattachment.
 - The original G5.13 `unshare` and `clone` masked-argument rules were recovered from PowerShell history on 2026-12-19.
-- G5.21 also added allow rules for `mount`, `umount2`, and `pivot_root`. The expected audited profile SHA256 is `F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FCF`; exact hash reproduction is pending operator confirmation.
+- G5.21 also added allow rules for `mount`, `umount2`, and `pivot_root`. The reconstructed profile produced the exact audited SHA256 `F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FCF`; operator reported `PASS_A19_G521_PROFILE_RECONSTRUCTION` on 2026-12-19. This confirms exact profile identity, not yet successful use by the live Paperclip app.
 
 ## Operational rules
 
@@ -52,9 +52,9 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 
 ## Next acceptance gate
 
-First run `Restore-A19CodexSeccompProfile.ps1` and require exact SHA256 match with the audited value. Do not apply a profile or recreate the app if the hash differs.
+The exact G5.21 profile identity is confirmed. Before changing the app container, perform one bounded change-readiness check: capture the app's complete recreate configuration and rollback plan, and account for the Responses Sidecar that shares the app network namespace. Do not touch PostgreSQL or either persistent volume.
 
-After profile identity is confirmed, run one real Paperclip task through the Codex provider and verify:
+After the app is recreated with the exact profile and health is confirmed, run one real Paperclip task through the Codex provider and verify:
 - session creation succeeds;
 - `AGENTS.md` is read;
 - a harmless test file is written in the task workspace;
