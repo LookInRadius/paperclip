@@ -90,3 +90,4 @@ Operator-confirmed gates:
 - G5.33: all 5 runtime-field checks PASS; `TTY=False`, so `ConsoleSize=58x171` is inactive; `Hostname` is Docker-generated short container ID; runtime `runc` is default.
 
 Decision: stop creating serial diagnostic epochs. The next engineering artifact should be one consolidated, reviewable transaction runner with a dry-run plan, explicit operator confirmation before any mutation, preservation of old App for rollback, no PostgreSQL/network/volume recreation, health gates, and a tested rollback path. Do not execute mutations until that single script has been statically reviewed and its exact operations and recovery conditions are presented to the operator.\n
+- `Test-A19DockerEngineTransport.ps1` — G5.35 read-only transport smoke test. Sends only `GET /_ping` and `GET /version`; does not list or inspect containers and performs no mutations. Awaiting operator run.
