@@ -38,3 +38,7 @@ Any failed condition is a failure; do not proceed to the App transaction. The Do
 ## Operator sequence
 
 First run Plan mode and inspect the output. Only after reviewing the plan and explicitly deciding to run the disposable probe, use the execution switch and approval token. Do not run the real App transaction from this script.
+
+## Cleanup recovery hardening
+
+If Docker creates the named probe but the create response is lost or cannot be parsed before the container ID is captured, the script now recovers by the fixed unique name, verifies the ownership label, pinned image ID and full container ID, then removes only that container. If ownership cannot be proven, it leaves the resource untouched and reports that manual inspection is required. Commit: `6864e42`.
