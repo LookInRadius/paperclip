@@ -4388,7 +4388,7 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
         return { ...entry, answer: entry.answer + event.message, status: "running" };
       }
       if (event.type === "query.done") {
-        return { ...entry, status: "done", answer: event.answer ?? entry.answer };
+        return { ...entry, status: "done", answer: event.answer || entry.answer };
       }
       if (event.type === "query.error") {
         return { ...entry, status: "error", errorMessage: event.message ?? "agent session error" };
@@ -4422,7 +4422,12 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
         querySessionId?: string;
         channel?: string;
         issue?: { identifier?: string | null };
+        status?: string;
+        answer?: string;
       };
+      // The run may finish before this component subscribes to the stream;
+      // the start response then carries the terminal state and canonical answer.
+      const settled = result.status === "done" || result.status === "failed";
       setThread((prev) => prev.map((entry) =>
         entry.id === entryId ? {
           ...entry,
@@ -4430,7 +4435,9 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
           querySessionId: result.querySessionId ?? result.operationId,
           hiddenIssueIdentifier: result.issue?.identifier ?? null,
           channel: result.channel ?? `llm-wiki:query:${result.operationId}`,
-          status: "running",
+          status: settled ? (result.status === "done" ? "done" : "error") : "running",
+          ...(settled && result.status === "done" ? { answer: result.answer ?? entry.answer } : {}),
+          ...(settled && result.status === "failed" ? { errorMessage: "agent session error" } : {}),
         } : entry,
       ));
       setPrompt("");

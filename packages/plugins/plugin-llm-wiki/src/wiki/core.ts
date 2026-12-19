@@ -3899,11 +3899,24 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
     question,
   });
 
+  let lastRunId: string | null = null;
   let answer = "";
+  // Serialize every lifecycle write so a fast terminal event can never be
+  // overwritten by the later "running" bookkeeping.
+  let terminal: { status: "done" | "failed"; answer: string; runId: string } | null = null;
+  let lifecycle: Promise<void> = Promise.resolve();
+  const enqueue = (work: () => Promise<unknown>) => {
+    lifecycle = lifecycle.then(async () => { await work(); }).catch((err) => {
+      ctx.logger.warn("LLM Wiki query lifecycle update failed", { error: err instanceof Error ? err.message : String(err) });
+    });
+  };
   const sendResult = await ctx.agents.sessions.sendMessage(session.sessionId, input.companyId, {
     prompt,
     reason: "LLM Wiki query",
+    issueId: operation.issue.id,
     onEvent: (event) => {
+      if (terminal) return;
+      if (event.runId && lastRunId && event.runId !== lastRunId) return;
       if (event.eventType === "chunk" && event.stream !== "stderr" && event.message) {
         answer += event.message;
       }
@@ -3920,6 +3933,14 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
       });
       if (isTerminalSessionEvent(event)) {
         const finalStatus = event.eventType === "done" ? "done" : "failed";
+        if (event.eventType === "done") {
+          const payloadFinal = event.payload && typeof (event.payload as Record<string, unknown>).finalText === "string"
+            ? ((event.payload as Record<string, unknown>).finalText as string)
+            : "";
+          const canonical = payloadFinal.trim() || (event.message ?? "").trim();
+          if (canonical) answer = canonical;
+        }
+        terminal = { status: finalStatus, answer, runId: event.runId };
         ctx.streams.emit(channel, {
           type: event.eventType === "done" ? "query.done" : "query.error",
           operationId: operation.operationId,
@@ -3931,47 +3952,65 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
           message: event.message,
         });
         ctx.streams.close(channel);
-        void markOperation(ctx, {
+        const finalAnswer = answer;
+        enqueue(() => markOperation(ctx, {
           companyId: input.companyId,
           operationId: operation.operationId,
           status: finalStatus,
           runId: event.runId,
           warning: event.eventType === "error" ? event.message : null,
-          metadata: { answerLength: answer.length },
-        });
-        void ctx.db.execute(
+          metadata: { answerLength: finalAnswer.length },
+        }));
+        enqueue(() => ctx.db.execute(
           `UPDATE ${tableName(ctx.db.namespace, "wiki_query_sessions")}
               SET status = $3,
                   updated_at = now()
             WHERE company_id = $1 AND id = $2`,
           [input.companyId, operation.operationId, finalStatus === "done" ? "completed" : "failed"],
-        );
-        void ctx.issues.createComment(
+        ));
+        enqueue(() => ctx.issues.createComment(
           operation.issue.id,
           event.eventType === "done"
-            ? `Query completed.\n\n${answer.trim() || "_No answer text was streamed._"}`
+            ? `Query completed.\n\n${finalAnswer.trim() || "_No answer text was streamed._"}`
             : `Query failed: ${event.message ?? "agent session ended with an error"}`,
           input.companyId,
-        );
-        void ctx.issues.update(
+        ));
+        enqueue(() => ctx.issues.update(
           operation.issue.id,
           { status: event.eventType === "done" ? "done" : "blocked", originRunId: event.runId },
           input.companyId,
-        );
+        ));
       }
     },
   });
+  lastRunId = sendResult.runId;
 
-  await markOperation(ctx, {
-    companyId: input.companyId,
-    operationId: operation.operationId,
-    status: "running",
-    runId: sendResult.runId,
+  // Only record "running" if the run has not already reached a terminal state.
+  enqueue(async () => {
+    if (terminal) {
+      await markOperation(ctx, {
+        companyId: input.companyId,
+        operationId: operation.operationId,
+        status: (terminal as { status: string }).status,
+      });
+      return;
+    }
+    await markOperation(ctx, {
+      companyId: input.companyId,
+      operationId: operation.operationId,
+      status: "running",
+      runId: sendResult.runId,
+    });
+    if (!terminal) {
+      await ctx.issues.update(operation.issue.id, { originRunId: sendResult.runId }, input.companyId);
+    }
   });
-  await ctx.issues.update(operation.issue.id, { originRunId: sendResult.runId }, input.companyId);
+  await lifecycle;
+  const finished = terminal as { status: "done" | "failed"; answer: string } | null;
 
   return {
-    status: "running",
+    status: finished ? finished.status : "running",
+    ...(finished ? { answer: finished.answer } : {}),
     wikiId,
     spaceSlug: space.slug,
     operationId: operation.operationId,

@@ -3624,7 +3624,7 @@ Duplicate headings receive stable suffixes.
       seq: 2,
       eventType: "done",
       stream: "system",
-      message: "Run completed",
+      message: null,
       payload: null,
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -3637,6 +3637,59 @@ Duplicate headings receive stable suffixes.
     expect(harness.dbExecutes.some((execute) =>
       execute.sql.includes("wiki_query_sessions") && execute.params?.includes("completed"),
     )).toBe(true);
+  });
+
+  it("binds the query run to the hidden issue and prefers the canonical final answer", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    let sentIssueId: string | undefined;
+    const sendCalls: unknown[] = [];
+    const original = harness.ctx.agents.sessions.sendMessage.bind(harness.ctx.agents.sessions);
+    harness.ctx.agents.sessions.sendMessage = async (sessionId, companyId, opts) => {
+      sendCalls.push(opts);
+      sentIssueId = (opts as { issueId?: string }).issueId;
+      return original(sessionId, companyId, opts);
+    };
+    const streamEvents: Array<Record<string, unknown>> = [];
+    harness.ctx.streams.emit = (_c, event) => { streamEvents.push(event as Record<string, unknown>); };
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.performAction<{ sessionId: string; runId: string; issue: { id: string }; status: string }>(
+      "start-query", { companyId: COMPANY_ID, question: "Canonical?" });
+    expect(sendCalls).toHaveLength(1);
+    expect(sentIssueId).toBe(result.issue.id);
+    expect(result.status).toBe("running");
+
+    harness.simulateSessionEvent(result.sessionId, { runId: result.runId, seq: 1, eventType: "chunk", stream: "stdout", message: "log noise", payload: null });
+    harness.simulateSessionEvent(result.sessionId, { runId: result.runId, seq: 2, eventType: "done", stream: "system",
+      message: "Canonical answer", payload: { finalText: "Canonical answer" } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(streamEvents).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "query.done", answer: "Canonical answer" }),
+    ]));
+  });
+
+  it("does not overwrite a terminal status with running when the run finishes during sendMessage", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    const original = harness.ctx.agents.sessions.sendMessage.bind(harness.ctx.agents.sessions);
+    let emitFast: (() => void) | undefined;
+    harness.ctx.agents.sessions.sendMessage = async (sessionId, companyId, opts) => {
+      const receipt = await original(sessionId, companyId, opts);
+      const onEvent = (opts as { onEvent?: (e: unknown) => void }).onEvent!;
+      emitFast = () => onEvent({ runId: receipt.runId, seq: 1, eventType: "done", stream: "system", message: "Fast answer", payload: null });
+      emitFast();
+      return receipt;
+    };
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.performAction<{ status: string; answer?: string; operationId: string }>(
+      "start-query", { companyId: COMPANY_ID, question: "Fast?" });
+    expect(result.status).toBe("done");
+    expect(result.answer).toBe("Fast answer");
+    const statuses = harness.dbExecutes
+      .filter((e) => /UPDATE .*wiki_operations/.test(e.sql) && e.params?.[1] === result.operationId)
+      .map((e) => e.params?.[2]);
+    expect(statuses.at(-1)).toBe("done");
+    expect(statuses).not.toContain("running");
   });
 
   it("files a streamed query answer as a page through a hidden file-as-page operation", async () => {

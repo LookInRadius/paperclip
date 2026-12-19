@@ -52,6 +52,7 @@ import { issueApprovalService } from "./issue-approvals.js";
 import { approvalService } from "./approvals.js";
 import { getStorageService } from "../storage/index.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
 import { pluginRegistryService } from "./plugin-registry.js";
@@ -3615,12 +3616,17 @@ export function buildHostServices(
           .then((rows) => rows[0] ?? null);
         if (!session) throw new Error(`Session not found: ${params.sessionId}`);
 
+        // Bind the run to an issue when requested. The issue must be in the
+        // company and readable by the plugin; Paperclip Runner requires a task.
+        const boundIssueId = params.issueId ? (await requirePluginReadableIssue(params.issueId, companyId)).id : null;
+
         const run = await heartbeat.wakeup(session.agentId, {
           source: "automation",
           triggerDetail: "system",
           reason: params.reason ?? null,
-          payload: { prompt: params.prompt },
+          payload: boundIssueId ? { prompt: params.prompt, issueId: boundIssueId } : { prompt: params.prompt },
           contextSnapshot: {
+            ...(boundIssueId ? { issueId: boundIssueId, taskId: boundIssueId } : {}),
             taskKey: session.taskKey,
             wakeReason: params.reason ?? null,
             wakeSource: "automation",
@@ -3666,7 +3672,13 @@ export function buildHostServices(
               send(encoded, callback) {
                 const event = JSON.parse(encoded) as import("@paperclipai/shared").LiveEvent;
                 const payload = event.payload;
-                if (event.type === "heartbeat.run.log" || event.type === "heartbeat.run.event") {
+                const noiseEventType = typeof payload.eventType === "string" ? payload.eventType : null;
+                const isSystemNoise = event.type === "heartbeat.run.event" &&
+                  (payload.stream === "system" ||
+                    noiseEventType === "lifecycle" || noiseEventType === "run.presentation.resolved");
+                if (isSystemNoise) {
+                  // Lifecycle/presentation bookkeeping is not part of the answer.
+                } else if (event.type === "heartbeat.run.log" || event.type === "heartbeat.run.event") {
                   notifyWorker("agents.sessions.event", {
                     sessionId: params.sessionId,
                     runId: run.id,
@@ -3687,7 +3699,7 @@ export function buildHostServices(
                       stream: "system",
                       message: status === "succeeded"
                         ? (typeof payload.finalText === "string" ? payload.finalText : null)
-                        : `Run ${status}`,
+                        : (typeof payload.error === "string" && payload.error ? `Run ${status}: ${payload.error}` : `Run ${status}`),
                       payload: payload,
                     });
                     cleanup();
@@ -3719,6 +3731,26 @@ export function buildHostServices(
                 ["heartbeat.run.log", "heartbeat.run.event", "heartbeat.run.status"].includes(event.type)) delivery.enqueue(event);
           });
           const stopDelivery = () => { active = false; delivery.dispose(); unsubscribe(); };
+
+          // The run may have reached a terminal status before the subscription
+          // existed (fast completion/failure/cancel). Reconcile from the DB.
+          try {
+            const [current] = await db
+              .select()
+              .from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)));
+            if (current && typeof current.status === "string" && TERMINAL_STATUSES.has(current.status)) {
+              delivery.enqueue({
+                id: 0,
+                type: "heartbeat.run.status",
+                companyId,
+                createdAt: new Date().toISOString(),
+                payload: buildHeartbeatRunStatusLiveEventPayload(current as never),
+              } as never);
+            }
+          } catch (err) {
+            logger.warn({ err, pluginId, runId: run.id }, "plugin session terminal-state reconciliation failed");
+          }
 
           // Safety-net timeout: if the run never reaches a terminal status,
           // force-cleanup the subscription to prevent unbounded leaks.

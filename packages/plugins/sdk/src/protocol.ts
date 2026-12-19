@@ -2288,7 +2288,7 @@ export interface WorkerToHostMethods {
     result: Array<{ sessionId: string; agentId: string; companyId: string; status: "active" | "closed"; createdAt: string }>,
   ];
   "agents.sessions.sendMessage": [
-    params: { sessionId: string; companyId: string; prompt: string; reason?: string },
+    params: { sessionId: string; companyId: string; prompt: string; reason?: string; issueId?: string },
     result: { runId: string },
   ];
   "agents.sessions.close": [
