@@ -92,9 +92,9 @@ Operator-confirmed gates:
 Decision: stop creating serial diagnostic epochs. The next engineering artifact should be one consolidated, reviewable transaction runner with a dry-run plan, explicit operator confirmation before any mutation, preservation of old App for rollback, no PostgreSQL/network/volume recreation, health gates, and a tested rollback path. Do not execute mutations until that single script has been statically reviewed and its exact operations and recovery conditions are presented to the operator.\n
 - `Test-A19DockerEngineTransport.ps1` — G5.35 read-only transport smoke test. Operator reported `PASS_A19_G535_TRANSPORT_SMOKE` on 2026-12-19: `/_ping` and `/version` succeeded; Engine API 1.55, Docker Engine 29.7.2, OS linux. No container data read and no Docker mutations. The initial unsupported synchronous pipe timeout setters were removed in commit `6480401072ba53223dec7a336991d1de8780fd81`. Connection timeout is enforced; response-read timeout is not implemented.
 
-- `A19_G536_PLAN_STAGE_CONTRACT.md` — defines the first non-mutating stage of the consolidated transaction runner: live GET-only inspect comparison, in-memory create-payload preparation, redacted output, and a hard block until seccomp profile delivery to Docker Desktop's Linux daemon is proven. Not another diagnostic checklist; it is the implementation contract for the runner.
+- `A19_G536_PLAN_STAGE_CONTRACT.md` — defines the non-mutating live Plan stage and in-memory create-payload preparation. Seccomp delivery uses inline JSON in `HostConfig.SecurityOpt`, read on the Windows client and sent to the daemon; no Windows path is sent.
 
-- `Invoke-A19G536Plan.ps1` — G5.36 read-only live Plan stage. Decrypts the approved DPAPI snapshot in memory, GET-inspects only the three pinned container IDs, compares restore-critical App/Sidecar fields, checks profile/source hashes, and emits redacted fingerprints. Sends no mutating Docker API methods. It deliberately ends `BLOCKED_A19_G536_SECCOMP_DELIVERY` because access to a Windows TEMP seccomp file by Docker Desktop's Linux daemon has not been proven; create payloads and Execute are not implemented.
+- `Invoke-A19G536Plan.ps1` — G5.36 read-only live Plan stage. Decrypts the approved DPAPI snapshot in memory, GET-inspects only the three pinned container IDs, compares restore-critical App/Sidecar fields, validates the profile and prepares inline seccomp JSON in memory. Sends no mutating Docker API methods.
 
 
 ## G5.36 seccomp delivery correction
@@ -122,3 +122,16 @@ G5.37 review note: first operator run identified `MaskedPaths` and `ReadonlyPath
 Operator reported `PASS_A19_G537_APP_PAYLOAD_PLAN` on 2026-12-19. Runtime metadata `MaskedPaths` (12 entries) and `ReadonlyPaths` (5 entries) were verified and omitted; inactive `ConsoleSize` was omitted; all App payload checks passed. Payload fingerprint: `775DB21F32EFECA4EE09A6915C15E4DF647B96ADCCBEC33860E7AB8C126A9E34` (13,647 UTF-8 bytes). No create request was sent and Docker was not mutated.
 
 A final static-review hardening was added after acceptance: the builder now also rejects unknown non-default Config fields and omits `Config.Hostname` only when it exactly matches the old container's generated 12-character ID prefix. Any other non-default hostname blocks the plan. Script commit: `0a96f58`; contract commit: `3aa6b72`. Operator rerun is required to validate this additional guard before payload freeze.
+
+
+## G5.38 disposable seccomp proof
+
+- `A19_G538_DISPOSABLE_SECCOMP_PROBE.md` defines the isolated proof. `Test-A19G538SeccompProbe.ps1` defaults to Plan-only. Execution requires `-Execute -ApprovalToken A19-G538-DISPOSABLE-ONLY`.
+- The probe uses the pinned image, `NetworkMode=none`, no mounts, no published ports, no environment variables/secrets, user `node`, `CapDrop=ALL`, `no-new-privileges`, read-only rootfs, 256 MiB memory and 64 PID limit. It runs only a Node check that exits 0 when `/proc/self/status` reports `Seccomp: 2`.
+- Before and after execution it verifies the pinned App, Sidecar and PostgreSQL IDs remain running. It verifies the probe's exact `SecurityOpt` fingerprint, image, network and zero mounts, then removes only the owned probe container. No network or volume is created or modified.
+- Docker Engine helper limitation remains: connection timeout is enforced; synchronous response-read timeout is not implemented. The probe uses only bounded known endpoints and a 30-second process poll.
+- G5.38 script commits: `c1cdf72` initial, `ae3d761` bounded poll/resource limits, `a2cb625` live baseline guards, `5f84fb9` post-cleanup baseline recheck. Design commit: `e4c3742`. Static review complete; operator Plan run and explicit execution approval pending.
+
+## G5.37 payload guard follow-up
+
+- Operator accepted the original G5.37 payload plan. A later static hardening adds validation of unknown non-default Config fields and omits the generated Hostname only when it equals the old container's short ID. That final hardening has not yet been operator-run. Rerun `Invoke-A19G537PayloadPlan.ps1` from commit `0a96f58` or later before treating the payload as frozen.
