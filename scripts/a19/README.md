@@ -69,3 +69,4 @@ After the App is recreated with the exact profile and health is confirmed, run o
 - the task completes and its result is persisted in Paperclip.
 
 Only then mark the Codex sandbox integration as working.
+\n- `Get-A19G533RuntimeFieldAudit.ps1` — focused read-only audit of `Hostname`, `Runtime`, `Tty`, and `ConsoleSize`, the only unresolved create-API compatibility fields from G5.32. Prints only these non-secret values; no Docker calls or mutations. Awaiting operator run.\n
