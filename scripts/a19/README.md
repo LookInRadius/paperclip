@@ -1,0 +1,52 @@
+# A19 Paperclip lab operations
+
+This directory stores reusable, tested operational scripts for the Windows PowerShell 5.1 A19 Paperclip lab. Do not rely on chat history as the only copy of a working procedure.
+
+## Current baseline
+
+- Repository: `LookInRadius/paperclip`
+- Lab branch: `lab/base-2026.1214.0`
+- Test app: `paperclip-a19-test-app`
+- Test PostgreSQL: `paperclip-a19-test-pg`
+- App network: `paperclip-a19-test-net` (internal)
+- Persistent volumes: `paperclip-a19-test-home`, `paperclip-a19-test-pgdata`
+- Local access: `http://127.0.0.1:13100`
+- Paperclip image: `paperclip:a19-test-b46478882-wiki`
+- Paperclip commit: `b46478882c87a8ba5e9b6f8b44761c9fa766019f`
+
+## Verified findings
+
+- PostgreSQL readiness probe passed.
+- Paperclip health endpoint returned `status=ok`, authenticated/private mode, bootstrap ready.
+- PostgreSQL dump and Paperclip home TAR backup were created and validated on 2026-12-19.
+- Bubblewrap binary exists in the image at:
+  `/app/node_modules/.pnpm/@openai+codex@0.170.0-linux-x64/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex-resources/bwrap`
+- G5.17 full sandbox smoke test passed with a custom seccomp profile: user/PID/network/IPC/UTS namespaces, read-only root, writable /tmp bind, read and write test.
+- This smoke test does **not** prove that a full Paperclip Codex task succeeds.
+- Do not use `dangerouslySkipPermissions`; Paperclip Runner explicitly rejects it.
+- Do not use privileged mode or weaken seccomp globally.
+
+## Operational rules
+
+1. Store reusable scripts here before asking the operator to run them.
+2. Scripts must be complete, single-block PowerShell 5.1 compatible, and safe to rerun where practical.
+3. Never print API keys, passwords, tokens, or full connection strings.
+4. Never remove or recreate PostgreSQL or Paperclip volumes as part of an app-container change.
+5. Do not restart SPBOKS, portal, demo, or unrelated containers.
+6. Keep the existing app and Sidecar relationship in mind: the Responses Sidecar uses the app container's network namespace. Replacing the app changes its container ID and requires a planned Sidecar reattachment.
+7. Do not recreate the app until its complete current configuration, mounts, network, environment, and rollback plan are captured.
+8. Keep backup artifacts outside the repository. Never commit database dumps, volumes, secrets, or local config.
+
+## Scripts
+
+- `Test-A19CodexSandbox.ps1` — isolated Bubblewrap/seccomp smoke test. This is a prerequisite check, not an end-to-end Paperclip acceptance test.
+
+## Next acceptance gate
+
+Run one real Paperclip task through the Codex provider and verify:
+- session creation succeeds;
+- `AGENTS.md` is read;
+- a harmless test file is written in the task workspace;
+- the task completes and its result is persisted in Paperclip.
+
+Only then mark the Codex sandbox integration as working.
