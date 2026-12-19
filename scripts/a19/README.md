@@ -55,7 +55,7 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - `Get-A19G527ChangeReadiness.ps1` — read-only capture of app, Responses Sidecar, and PostgreSQL Docker inspect records; stores full inspect data encrypted with Windows DPAPI for the current user and writes a sanitized summary. PASS reported on 2026-12-19.
 - `Get-A19G527RecreatePlan.ps1` — read-only analysis of the DPAPI bundle, showing recreate-relevant Docker settings while suppressing environment-variable values. Operator independently inspected the relevant decrypted settings.
 - `Get-A19G530TransactionPlan.ps1` — read-only preflight of the fixed A19 container identities, profile/source hashes, network, ports, and persistent volumes; prints proposed transaction sequence only. No Docker mutations. G5.30 JSON parsing was corrected to assign `ConvertFrom-Json -InputObject` directly (avoids PS 5.1 pipeline array enumeration) and includes a synthetic three-record parser self-test. Operator reported `PASS_A19_G530_PLAN_PREFLIGHT` with all 18 checks passing on 2026-12-19.
-- `Get-A19G531AppRestoreAudit.ps1` — read-only audit of the full App restore configuration stored in the DPAPI bundle. Prints counts and SHA256 fingerprints, never environment values or secrets; no Docker calls or mutations. Newly committed; awaiting operator run.
+- `Get-A19G531AppRestoreAudit.ps1` — read-only audit of the full App restore configuration stored in the DPAPI bundle. Prints counts and SHA256 fingerprints, never environment values or secrets; no Docker calls or mutations. Operator reported `PASS_A19_G531_RESTORE_AUDIT` with all 18 checks passing on 2026-12-19. Environment count 24; labels count 0; configuration fingerprints recorded in the operator output.
 
 ## Next acceptance gate
 
