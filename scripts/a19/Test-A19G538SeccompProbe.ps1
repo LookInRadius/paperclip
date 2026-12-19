@@ -106,6 +106,7 @@ if ($existing.StatusCode -ne 404) { throw ("PROBE_NAME_LOOKUP_HTTP_{0}" -f $exis
 
 $createdId=$null
 $cleanupPassed=$false
+$baselineAfterPassed=$false
 try {
     $createResponse=Invoke-A19DockerApi -Method POST -Path ("/containers/create?name={0}" -f $name) -Body $bodyJson -TimeoutMs 15000
     if ($createResponse.StatusCode -ne 201) { throw ("PROBE_CREATE_HTTP_{0}" -f $createResponse.StatusCode) }
@@ -150,9 +151,12 @@ try {
         } elseif ($deleteInspect.StatusCode -eq 404) { $cleanupPassed=$true }
         else { throw ("PROBE_CLEANUP_INSPECT_HTTP_{0}; ID={1}" -f $deleteInspect.StatusCode,$createdId) }
     }
+    if ($cleanupPassed) { Write-Host 'PROBE_CLEANUP=PASS' }
+    Assert-A19G538Baseline
+    $baselineAfterPassed=$true
+    Write-Host 'APP_SIDECAR_POSTGRES_UNCHANGED=LIVE_PREFLIGHTED_AND_RECHECKED'
 }
 if (!$cleanupPassed) { throw 'PROBE_CLEANUP_NOT_CONFIRMED' }
-Write-Host 'PROBE_CLEANUP=PASS'
-Write-Host 'APP_SIDECAR_POSTGRES_UNCHANGED=LIVE_PREFLIGHTED_AND_RECHECKED'
+if (!$baselineAfterPassed) { throw 'BASELINE_POSTCHECK_NOT_CONFIRMED' }
 Write-Host 'PERSISTENT_VOLUMES_UNCHANGED=BY_SCOPE'
 Write-Host 'RESULT=PASS_A19_G538_SECCOMP_PROBE'
