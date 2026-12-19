@@ -27,6 +27,7 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 - Do not use privileged mode or weaken seccomp globally.
 - Responses Sidecar source was copied from the running container and SHA256-verified locally on 2026-12-19:
   `ECEC31CBB1A2E9D02F97CDC056545832189E599BB92A1FD3726D064AFA059074`.
+- Sidecar functional smoke test passed on 2026-12-19: `GET /v1/models` returned `gpt-5.6-sol`; `POST /v1/responses` returned the expected fixture response. Result: `PASS_A19_SIDECAR_FUNCTIONAL`.
 - Sidecar currently shares the Paperclip app network namespace. Replacing the app changes its container ID and requires planned Sidecar reattachment.
 
 ## Operational rules
@@ -42,7 +43,8 @@ This directory stores reusable operational scripts for the Windows PowerShell 5.
 
 ## Scripts
 
-- `Test-A19ResponsesSidecar.ps1` — functional GET /v1/models and POST /v1/responses fixture smoke test. Saved, awaiting execution; not yet verified.
+- `Test-A19CodexSandbox.ps1` — isolated Bubblewrap/seccomp prerequisite smoke test.
+- `Test-A19ResponsesSidecar.ps1` — functional GET /v1/models and POST /v1/responses fixture smoke test; PASS reported on 2026-12-19.
 
 ## Next acceptance gate
 
