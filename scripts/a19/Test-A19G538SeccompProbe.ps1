@@ -114,7 +114,18 @@ try {
     if ($createdId -notmatch '^[0-9a-f]{64}$') { throw 'PROBE_CREATE_ID_INVALID' }
     Write-Host 'PROBE_CREATE=PASS'
     $startResponse=Invoke-A19DockerApi -Method POST -Path ("/containers/{0}/start" -f $createdId) -TimeoutMs 15000
-    if ($startResponse.StatusCode -notin @(204,304)) { throw ("PROBE_START_HTTP_{0}" -f $startResponse.StatusCode) }
+    if ($startResponse.StatusCode -notin @(204,304)) {
+        $startMessage=$null
+        try {
+            $startError=ConvertFrom-A19DockerJson -Json $startResponse.Body
+            if ($startError -and $startError.message) { $startMessage=[string]$startError.message }
+        } catch { }
+        if ([string]::IsNullOrWhiteSpace($startMessage)) { $startMessage=$startResponse.Body }
+        if ($startMessage.Length -gt 1600) { $startMessage=$startMessage.Substring(0,1600) }
+        $startMessage=$startMessage -replace '[\r\n\t]+',' '
+        Write-Host ("PROBE_START_ERROR={0}" -f $startMessage)
+        throw ("PROBE_START_HTTP_{0}" -f $startResponse.StatusCode)
+    }
     Write-Host 'PROBE_START=PASS'
     $deadline=[DateTime]::UtcNow.AddSeconds(30)
     do {
