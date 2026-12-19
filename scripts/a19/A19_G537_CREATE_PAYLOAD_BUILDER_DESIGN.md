@@ -29,7 +29,7 @@ Turn the operator-approved G5.27 inspect snapshot plus G5.36 live inspect into e
 - Print only resource names, field-presence results, counts, byte lengths and SHA256 fingerprints. Never print payload JSON, Env entries, profile JSON, labels, or secrets.
 - Hash canonical UTF-8 compact JSON for Config, HostConfig, NetworkingConfig and full create body.
 - Explicitly report `DOCKER_MUTATIONS=NONE` and `CREATE_REQUESTS_SENT=0`.
-- Fail closed on any unknown non-default HostConfig field; list field names only and require review rather than silently dropping them. Explicitly classify `MaskedPaths` and `ReadonlyPaths` as daemon/runtime inspect metadata (not create request fields): require both snapshot and live values to be arrays of strings and exactly equal, report only their counts, then omit them from create payload. Omit `ConsoleSize` only when `Tty=false`; otherwise fail closed.
+- Fail closed on any unknown non-default Config or HostConfig field; list field names only and require review rather than silently dropping them. Config `Hostname` is treated as Docker-generated only when it exactly equals the old container's 12-character ID prefix; it is then omitted so Docker generates a new hostname. Any other non-default Hostname blocks the plan. Explicitly classify `MaskedPaths` and `ReadonlyPaths` as daemon/runtime inspect metadata (not create request fields): require both snapshot and live values to be arrays of strings and exactly equal, report only their counts, then omit them from create payload. Omit `ConsoleSize` only when `Tty=false`; otherwise fail closed.
 
 ## Gate after G5.37
 
