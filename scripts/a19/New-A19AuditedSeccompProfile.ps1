@@ -12,7 +12,7 @@ $expectedHash = 'F0F97530C791C518AB96795145075C969A6FA5F500F8AB259E2005474A169FC
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 Write-Host '=== A19 G5.26 PROFILE REPRODUCTION ==='
 Invoke-WebRequest -Uri $profileUrl -OutFile $profilePath
-if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw 'PROFILE_DOWNLOAD_FAILED' }
+if (!(Test-Path -LiteralPath $profilePath)) { throw 'PROFILE_DOWNLOAD_FAILED' }
 
 $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
 if ($profile.defaultAction -ne 'SCMP_ACT_ERRNO') { throw 'UNEXPECTED_SECCOMP_DEFAULT_ACTION' }
