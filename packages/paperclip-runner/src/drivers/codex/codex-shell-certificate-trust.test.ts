@@ -133,10 +133,12 @@ describe.skipIf(!toolsAvailable)("Codex shell certificate trust (synthetic priva
     const args = createIsolatedCodexAppServerArgs(launchEnvironment);
     const injectedEnvironment = {
       ...createSanitizedCodexEnvironment(launchEnvironment),
+      CODEX_CA_CERTIFICATE: caCertificatePath,
       GIT_SSL_CAINFO: caCertificatePath,
       SSL_CERT_FILE: caCertificatePath,
     };
     const shellEnvironment = shellEnvironmentFromPolicy(args, injectedEnvironment);
+    expect(shellEnvironment.CODEX_CA_CERTIFICATE).toBe(caCertificatePath);
     expect(shellEnvironment.GIT_SSL_CAINFO).toBe(caCertificatePath);
     expect(shellEnvironment.SSL_CERT_FILE).toBe(caCertificatePath);
     const { stdout } = await execFileAsync(gitBinary, ["ls-remote", remoteUrl], {
@@ -171,6 +173,7 @@ describe.skipIf(!toolsAvailable)("Codex shell certificate trust (synthetic priva
       ...createSanitizedCodexEnvironment(launchEnvironment),
       HOME: codexHome,
       CODEX_HOME: join(codexHome, ".codex"),
+      CODEX_CA_CERTIFICATE: caCertificatePath,
       GIT_SSL_CAINFO: caCertificatePath,
       SSL_CERT_FILE: caCertificatePath,
       PAPERCLIP_AI_PROVIDER_KEY: secretValue,
@@ -190,6 +193,7 @@ describe.skipIf(!toolsAvailable)("Codex shell certificate trust (synthetic priva
       { env: injectedEnvironment, cwd: root, timeout: 60_000 },
     );
     const lines = stdout.split("\n");
+    expect(lines).toContain(`CODEX_CA_CERTIFICATE=${caCertificatePath}`);
     expect(lines).toContain(`GIT_SSL_CAINFO=${caCertificatePath}`);
     expect(lines).toContain(`SSL_CERT_FILE=${caCertificatePath}`);
     expect(stdout).not.toContain(secretValue);
