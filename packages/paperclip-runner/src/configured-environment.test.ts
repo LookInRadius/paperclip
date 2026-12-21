@@ -58,6 +58,16 @@ describe('controller-configured environment across native runner boundaries', ()
 
 
 describe("configured environment authority", () => {
+  it("preserves Codex's explicit custom CA setting through the trusted app-server and shell policy", () => {
+    const caPath = "/isolated/certs/private-root.pem";
+    const environment = { ...source, CODEX_CA_CERTIFICATE: caPath };
+    expect(createSanitizedCodexEnvironment(environment).CODEX_CA_CERTIFICATE).toBe(caPath);
+    const args = createIsolatedCodexAppServerArgs(environment);
+    const includeOnly = args.find(value => value.startsWith("shell_environment_policy.include_only="))!;
+    expect(JSON.parse(includeOnly.slice(includeOnly.indexOf("=") + 1))).toContain("CODEX_CA_CERTIFICATE");
+  });
+
+
   it("keeps selected bootstrap values in the environment rather than argv", () => {
     const environment = { PATH: "/bin", ...configuredEnvironmentProjection({ LANG: "configured-language-value" }) };
     const args = createIsolatedCodexAppServerArgs(environment);
