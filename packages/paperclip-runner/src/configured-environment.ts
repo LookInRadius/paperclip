@@ -12,7 +12,7 @@ export const SECRET_ENVIRONMENT_KEYS = "PAPERCLIP_SECRET_ENV_KEYS";
  * construction, so policies allow the names even when no value exists yet.
  * Values stay in the process environment, never in argv or configuration. */
 export const CERTIFICATE_ENVIRONMENT_KEYS = [
-  "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
+  "CODEX_CA_CERTIFICATE", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
   "DENO_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
 ] as const;
 
